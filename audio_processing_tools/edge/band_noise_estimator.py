@@ -47,6 +47,8 @@ def firmware_df(fs: float, n_fft: int) -> int:
     fs / n_fft for Hz. fs must be at least n_fft: below that the integer DF is
     0, a configuration the firmware never runs, so it is rejected.
     """
+    if int(n_fft) < 1:
+        raise ValueError(f"n_fft ({n_fft}) must be >= 1")
     df = int(fs) // int(n_fft)
     if df < 1:
         raise ValueError(

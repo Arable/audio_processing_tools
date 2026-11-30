@@ -125,3 +125,11 @@ def test_float_fs_gives_the_same_bins():
         a = estimate_rain_from_audio(_tone_at_bin(k), fs=FS, frame_length=N)
         b = estimate_rain_from_audio(_tone_at_bin(k), fs=float(FS), frame_length=N)
         assert a["rain_energy_frame_count"] == b["rain_energy_frame_count"]
+
+
+def test_zero_frame_length_is_rejected():
+    """frame_len = 0 is a ValueError, not a ZeroDivisionError from the bin-spacing division."""
+    cfg = BandNoiseEstimatorConfig(frame_len=0)
+    cfg.det.n_fft = 0
+    with pytest.raises(ValueError, match="n_fft"):
+        cfg.validate()
