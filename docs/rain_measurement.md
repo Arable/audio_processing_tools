@@ -82,6 +82,17 @@ and rewritten as `dsd_emulator_version` 1.1.0. The other 199,171 rows still have
 On those labelled rows the firmware bins change `weighted_dsd_sum` by ×1.021 on rain clips and ×0.956 on no-rain
 clips (pooled), so rain/no-rain separation improves slightly.
 
+Still to do (deferred): the label table holds 78,824 labelled files. Of the 1,244 not yet on firmware bins, 1 has a cached
+row and local audio (a file labelled rain in only some segments), 25 have a cached row but no local audio, and 1,218
+(mostly recorded in 2025–26) have no cached row at all (1,200 of them with local audio). Also deferred: the 199,171
+unlabelled rows.
+
+This should not have a major impact on rain detection evaluation. The detectors (WRM, NCL) are scored on their own
+outputs against the labels, and none of them reads this cache. The cache's `weighted_dsd_sum` is used only for rain-amount
+cross-checks, e.g. the full-minute check in `rain_anomaly_analysis` `wrm_vs_ncl_detection` and `MINUTE_SCALE` in
+`tune_ncl_rain_cost_optuna.py`. There the shift is a few percent, and the old bins slightly overstate rain energy
+on no-rain clips.
+
 ## 2. Band noise estimation and suppression
 
 A frame-causal noise estimator and suppressor scoped to the primary band, 400–700 Hz, the same band the
