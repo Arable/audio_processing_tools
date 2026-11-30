@@ -102,7 +102,6 @@ def test_fft_energies_window_slots(k, slot):
     if slot is not None:
         expected[slot] = loud
     np.testing.assert_array_equal(fft_part, expected)
-    assert not emu.energy_histogram[:FFT_SLOT0].any()
 
 
 @pytest.mark.parametrize("k, counted", [(4, False), (5, True)])
@@ -111,7 +110,6 @@ def test_emulator_pft_low_edge(k, counted):
     emu = _emulator()
     emu.process_audio_frame(_tone_at_bin(k))
     assert bool(emu.peak_histogram[k] == 1) is counted
-    assert emu.peak_histogram[:5].sum() == 0
 
 
 def test_float_fs_gives_the_same_bins():

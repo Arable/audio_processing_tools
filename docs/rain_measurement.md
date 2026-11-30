@@ -69,7 +69,7 @@ more than the rain band:
 
 audio_processing_tools PR #7 (merged 2026-11-30 as `bb0d6d7`) moved all of these to firmware's integer DF
 (`firmware_df` / `legacy_band_bins` in `band_noise_estimator.py`), and both reject `fs < n_fft`. Package
-version 1.1.0 is the first with the firmware bins.
+version 1.1.0 is the first release with the firmware bins (`bb0d6d7` itself still reported 0.1.0).
 
 The ADSE `dsd_from_raw_audio` cache is keyed by S3 key only, and `dsd_from_audio_keys(reprocess=False)` returns
 cached rows as they are. It holds 276,751 rows, written 2023-11 to 2025-06 by `raw-audio-tools`
