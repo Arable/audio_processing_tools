@@ -57,18 +57,22 @@ PFT_LOW_INDEX  = 100/DF + 1 = 5,    PFT_HIGH_INDEX = 1500/DF − 1 = 70
 lower window   = 300/DF = 14 .. 32,  upper window = 1000/DF = 47 .. 65
 ```
 
-`rain_estimator.py` and the DSD emulator on `main` (as of `92de827`) use the true spacing, `fs / 512 = 21.80 Hz`. That
-shifts more than the rain band:
+`rain_estimator.py` and the DSD emulator used the true spacing, `fs / 512 = 21.80 Hz`, until PR #7. That shifted
+more than the rain band:
 
-| | Firmware | Python on `main` |
+| | Firmware and Python since PR #7 | Python before PR #7 |
 |---|---|---|
 | Rain band | 20..33 | 19..32 |
-| PFT | 5..70 | 5..66 (`pft_high_idx` = 67, but the slice excludes it) |
+| PFT | 5..70 | 5..66 (`pft_high_idx` = 67, but the slice excluded it) |
 | Lower FFT window | 14..32 | 13..31 |
 | Upper FFT window | 47..65 | 45..63 |
 
-audio_processing_tools PR #7 (`vo/fix-dsd-band-bins`, open) moves all of these to firmware's integer
-DF. Until it merges, Python legacy DSD and window outputs don't line up with the device's.
+audio_processing_tools PR #7 (merged 2026-11-30 as `bb0d6d7`) moved all of these to firmware's integer DF
+(`firmware_df` / `legacy_band_bins` in `band_noise_estimator.py`), and both reject `fs < n_fft`. Package
+version 0.2.0 is the first with the firmware bins. The `dsd_from_raw_audio` cache is keyed by S3 key only, and
+`dsd_from_audio_keys(reprocess=False)` returns cached rows as they are, so it can mix old-bin and new-bin rows. Its
+`dsd_emulator_version` column tells them apart: 0.1.0 means the old bins (apart from anything written from
+`bb0d6d7` itself before the bump). An editable install reports the new version only after a reinstall (`uv sync`).
 
 ## 2. Band noise estimation and suppression
 

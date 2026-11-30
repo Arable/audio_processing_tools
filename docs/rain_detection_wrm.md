@@ -238,12 +238,12 @@ For each audio frame (512 samples, no overlap, no window function by default):
 1. **FFT** of the frame → magnitude spectrum.
 2. **Sum magnitude in [400, 700] Hz** — this is the fundamental resonance band. The sum of FFT magnitudes across bins in this range gives `drop_energy_level`.
 
-   *Bin edges (status note, October 2026):* firmware computes the bin spacing with integer
+   *Bin edges:* firmware computes the bin spacing with integer
    division, `DF = SAMPLING_FREQ / FFT_SAMPLE_LENGTH = 11162 / 512 = 21`
-   (`disdrometer_legacy.h`), so the band is bins 20..33. The Python emulator on `main` uses the
-   true spacing 21.80 Hz and gets bins 19..32; its peak-frequency and FFT-window bins are shifted
-   too (PFT high 67 vs 70, windows 13/45 vs 14/47). audio_processing_tools PR #7 aligns all of them
-   with firmware. See [rain_measurement.md](rain_measurement.md).
+   (`disdrometer_legacy.h`), so the band is bins 20..33. Before audio_processing_tools PR #7
+   (merged 2026-11-30) the Python emulator used the true spacing 21.80 Hz and got bins 19..32,
+   with shifted peak-frequency and FFT-window bins too (PFT high 67 vs 70, windows 13/45 vs
+   14/47). It now matches firmware. See [rain_measurement.md](rain_measurement.md).
 
    **Why this band:** This is where raindrop impacts produce the strongest response (the dome's fundamental resonance). The energy in this band is a proxy for the total impact energy.
 
