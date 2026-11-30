@@ -93,6 +93,48 @@ cross-checks, e.g. the full-minute check in `rain_anomaly_analysis` `wrm_vs_ncl_
 `tune_ncl_rain_cost_optuna.py`. There the shift is a few percent, and the old bins slightly overstate rain energy
 on no-rain clips.
 
+### 1.2 Emulator vs firmware parity (checked 2026-11-30)
+
+The emulator (`DsdProcessingEmualtor`) was compared with pluvira `origin/master` (`disdrometer_legacy.c/.h`,
+`disdrometer.c`, `audio.c`, `fft_helper.c`, `rain_models.c`). For the numbers, a float32 firmware-style path was
+run against the float64 emulator on 4,500 labelled clips (2.68M frames). The float64 path reproduces the emulator
+exactly.
+
+| Area | Firmware vs emulator | Measured effect |
+|---|---|---|
+| Log binning | Same formula (`floor(log(1 + (E − 0.6)·0.6) / log 1.13)`, clamped 0..31, only E > 0.6) and same `reverse_binning_func` weights | 54 of 2.68M frames (2e-5) change bin, all from the sample scaling below. Pooled W ×1.00004; no clip changes between rain and no rain |
+| Sample scaling | Firmware divides by `INT_MAX_16` = 32767; `pcm_to_float` by 32768 | As above |
+| float32 arithmetic | `arm_rfft_fast_f32` + `arm_cmplx_mag_f32`, float32 sums and `logf` vs float64 | No change beyond the scaling: 0 peak indices, 2 of 171,000 FFT-window bytes. Rounding is estimated with a float32 `scipy.fft`, not CMSIS |
+| PFT slots | Same rules: 30 slots of 2 s, most frequent peak index, ties go to the lowest index, empty slot = 0. Firmware slots are aligned to GMT seconds and written after the next frame; emulator slots are aligned to the clip start | Moving the slot boundaries by 1 frame (46 ms) changes 1.3% of slots (3.4% on rain clips); by 2 frames, 2.2% (5.6%). The rain model doesn't use PFT |
+| Minute alignment | Device minute = GMT tick to tick. `process_audio_file_dsd` runs the emulator with `ts=0`, so its minute and PFT slots start at the recording's first sample, and the row is labelled start + 1 min (end of minute, as in `dsd_raw`). The 3 s rain check in the last 3 s of the minute matches `wait_for_rain` | For a recording that starts on the minute: under 0.3% of a minute's frames, from command delay. 30,367 of the 276,751 cache keys (11%) don't start on the minute; for those the emulator's window and slots are shifted by that offset |
+
+Known differences that don't affect the cached data. `process_audio_file_dsd` trims a recording to 60 s only when
+its rounded duration is over 60 s, so a recording of 60.04–60.5 s keeps its extra frames. If its first minute has
+rain, the emulator emits a second row from them, labelled start + 2 min. The current cache has none: every key has
+exactly one row (276,751 rows, 276,751 keys).
+
+The differences:
+
+- The emulator starts in the raining state, so it always emits the first minute. The device emits a minute only
+  after it has detected rain.
+- When a dry minute is followed by a completed 3 s check, i.e. a recording that runs past 120 s, the emulator
+  emits a row for that check even if it finds no rain; the device uploads nothing for that minute.
+
+**Upload decoding.** Firmware builds the 132-byte `dsd` record `0x1A01`: 32 `uint16` loudness counts, then 30 PFT
+bytes at offset 64, then 38 FFT bytes at offset 94 (`SCALE_DSD_HISTOGRAM` is off in `scr.h`). device-data-parser
+v1.33.0 (prod) reads exactly that: `u2le` × 32, `u1` × 30, `u1` × 38. These land in `dsd_raw` columns `dsd0..31`,
+`pft0..29` and `fft0..37`, the same 100 values the emulator produces. Checked on 3 days of ALS `dsd_raw` (4.3M rows):
+counts reach 1,569, so 16 bits are in use, and 2.x firmware has no PFT index above 70 and no FFT byte below 25 (the
+empty-bin value). Exceptions:
+
+- Firmware 1.1.0.20 and 1.1.117.23 have FFT bytes below 25 in every row.
+- 1.1.0.23 has a PFT index above 70 in about 1 row in 10,000.
+- About 0.02% of rows on every build count more frames than a minute holds (up to 2,165 vs 1,308). This is
+  probably a late minute switch, giving a record longer than 60 s.
+
+Nothing here needs a code change. The scaling difference is at the 1e-5 level, and `pcm_to_float` is shared with
+the CM7 path and its golden baselines.
+
 ## 2. Band noise estimation and suppression
 
 A frame-causal noise estimator and suppressor scoped to the primary band, 400–700 Hz, the same band the
@@ -265,3 +307,7 @@ Sources (rain_anomaly_analysis; files from open PRs appear at these links once m
 - The band-noise skip while the scratch area is in use (section 2, Status) is from reading the source;
   how often it happens on devices hasn't been measured.
 - HW3.5 microphones and gain differ from HW3.0; none of the results above have been repeated on HW3.5.
+- The emulator doesn't model the noise-cancelled histogram (`nc_energy_histogram`, section 1 fed by `M_clean_fft`)
+  that firmware builds alongside the legacy one (section 1.2).
+- Whether a full-minute audio recording and the device's `dsd_raw` row for the same minute cover the same audio
+  hasn't been checked, so a direct emulator-vs-device comparison on those minutes is not yet validated.
