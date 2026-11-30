@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "audio-processing-tools"
-version = "0.1.0"                 # bump major if you’re breaking imports
+version = "1.1.0"                 # bump major if you’re breaking imports
 description = "Audio processing utilities for Mark-3 raw audio (fetch/parse/transform/edge DSP)."
 readme = "README.md"
 requires-python = ">=3.12"        # try 3.13; relax to 3.12 if any wheel lags

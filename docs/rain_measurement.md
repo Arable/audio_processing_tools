@@ -57,18 +57,41 @@ PFT_LOW_INDEX  = 100/DF + 1 = 5,    PFT_HIGH_INDEX = 1500/DF − 1 = 70
 lower window   = 300/DF = 14 .. 32,  upper window = 1000/DF = 47 .. 65
 ```
 
-`rain_estimator.py` and the DSD emulator on `main` (as of `92de827`) use the true spacing, `fs / 512 = 21.80 Hz`. That
-shifts more than the rain band:
+`rain_estimator.py` and the DSD emulator used the true spacing, `fs / 512 = 21.80 Hz`, until PR #7. That shifted
+more than the rain band:
 
-| | Firmware | Python on `main` |
+| | Firmware and Python since PR #7 | Python before PR #7 |
 |---|---|---|
 | Rain band | 20..33 | 19..32 |
-| PFT | 5..70 | 5..66 (`pft_high_idx` = 67, but the slice excludes it) |
+| PFT | 5..70 | 5..66 (`pft_high_idx` = 67, but the slice excluded it) |
 | Lower FFT window | 14..32 | 13..31 |
 | Upper FFT window | 47..65 | 45..63 |
 
-audio_processing_tools PR #7 (`vo/fix-dsd-band-bins`, open) moves all of these to firmware's integer
-DF. Until it merges, Python legacy DSD and window outputs don't line up with the device's.
+audio_processing_tools PR #7 (merged 2026-11-30 as `bb0d6d7`) moved all of these to firmware's integer DF
+(`firmware_df` / `legacy_band_bins` in `band_noise_estimator.py`), and both reject `fs < n_fft`. Package
+version 1.1.0 is the first release with the firmware bins (`bb0d6d7` itself still reported 0.1.0).
+
+The ADSE `dsd_from_raw_audio` cache is keyed by S3 key only, and `dsd_from_audio_keys(reprocess=False)` returns
+cached rows as they are. It holds 276,751 rows, written 2023-11 to 2025-06 by `raw-audio-tools`
+(`dsd_emulator_version` 0.0.28.dev0 to 1.0.10), whose emulator uses the true spacing. On 2026-11-30 the 77,580 rows
+with a rain/no-rain label in `device_audio_rain_classification` were recomputed from the audio with the firmware bins
+and rewritten as `dsd_emulator_version` 1.1.0. The other 199,171 rows still have the old bins. Filter on
+`dsd_emulator_version` or pass `reprocess=True`. An editable install reports the new version only after a reinstall
+(`uv sync`).
+
+On those labelled rows the firmware bins change `weighted_dsd_sum` by ×1.021 on rain clips and ×0.956 on no-rain
+clips (pooled), so rain/no-rain separation improves slightly.
+
+Still to do (deferred): the label table holds 78,824 labelled files. Of the 1,244 not yet on firmware bins, 1 has a cached
+row and local audio (a file labelled rain in only some segments), 25 have a cached row but no local audio, and 1,218
+(mostly recorded in 2025–26) have no cached row at all (1,200 of them with local audio). Also deferred: the 199,171
+unlabelled rows.
+
+This should not have a major impact on rain detection evaluation. The detectors (WRM, NCL) are scored on their own
+outputs against the labels, and none of them reads this cache. The cache's `weighted_dsd_sum` is used only for rain-amount
+cross-checks, e.g. the full-minute check in `rain_anomaly_analysis` `wrm_vs_ncl_detection` and `MINUTE_SCALE` in
+`tune_ncl_rain_cost_optuna.py`. There the shift is a few percent, and the old bins slightly overstate rain energy
+on no-rain clips.
 
 ## 2. Band noise estimation and suppression
 

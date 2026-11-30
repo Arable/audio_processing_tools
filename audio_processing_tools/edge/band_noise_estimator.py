@@ -40,13 +40,15 @@ def hz_to_bin(f_hz: float, fs: float, n_fft: int) -> int:
     return int(np.clip(np.round(f_hz * n_fft / fs), 0, n_fft // 2))
 
 
-def firmware_df(fs: float, n_fft: int) -> float:
+def firmware_df(fs: float, n_fft: int) -> int:
     """
     disdrometer_legacy.h's DF = SAMPLING_FREQ / FFT_SAMPLE_LENGTH, in integer
     C arithmetic (11162 // 512 = 21, not 21.80). Band-index math only; use
     fs / n_fft for Hz. fs must be at least n_fft: below that the integer DF is
     0, a configuration the firmware never runs, so it is rejected.
     """
+    if int(n_fft) < 1:
+        raise ValueError(f"n_fft ({n_fft}) must be >= 1")
     df = int(fs) // int(n_fft)
     if df < 1:
         raise ValueError(
@@ -70,8 +72,8 @@ def legacy_band_bins(lo_hz: float, hi_hz: float, fs: float, n_fft: int) -> Tuple
     legacy counterpart to match.
     """
     df = firmware_df(fs, n_fft)
-    low_bin = int(int(lo_hz) // df) + 1
-    high_bin = int(int(hi_hz) // df)
+    low_bin = int(lo_hz) // df + 1
+    high_bin = int(hi_hz) // df
     return low_bin, high_bin
 
 
@@ -542,11 +544,6 @@ class BandNoiseEstimatorConfig:
         lo, hi = self.band_hz
         if not (0 < lo < hi < 0.5 * self.fs):
             raise ValueError("band_hz out of range")
-        if int(self.fs) // int(self.frame_len) <= 0:
-            raise ValueError(
-                f"fs={self.fs} must be >= frame_len={self.frame_len} so legacy_band_bins' "
-                "frequency resolution (fs // frame_len) is nonzero"
-            )
         legacy_lo_bin, legacy_hi_bin = legacy_band_bins(lo, hi, self.fs, self.frame_len)
         max_bin = self.frame_len // 2
         if not (0 <= legacy_lo_bin <= legacy_hi_bin <= max_bin):
