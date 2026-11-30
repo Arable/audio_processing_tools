@@ -108,7 +108,12 @@ exactly.
 | PFT slots | Same rules: 30 slots of 2 s, most frequent peak index, ties go to the lowest index, empty slot = 0. Firmware slots are aligned to GMT seconds and written after the next frame; emulator slots are aligned to the clip start | Moving the slot boundaries by 1 frame (46 ms) changes 1.3% of slots (3.4% on rain clips); by 2 frames, 2.2% (5.6%). The rain model doesn't use PFT |
 | Minute alignment | Device minute = GMT tick to tick. `process_audio_file_dsd` runs the emulator with `ts=0`, so its minute and PFT slots start at the recording's first sample, and the row is labelled start + 1 min (end of minute, as in `dsd_raw`). The 3 s rain check in the last 3 s of the minute matches `wait_for_rain` | For a recording that starts on the minute: under 0.3% of a minute's frames, from command delay. 30,367 of the 276,751 cache keys (11%) don't start on the minute; for those the emulator's window and slots are shifted by that offset |
 
-Known differences that don't affect the cached data (it uses only the first 60 s of each recording):
+Known differences that don't affect the cached data. `process_audio_file_dsd` trims a recording to 60 s only when
+its rounded duration is over 60 s, so a recording of 60.04–60.5 s keeps its extra frames. If its first minute has
+rain, the emulator emits a second row from them, labelled start + 2 min. The current cache has none: every key has
+exactly one row (276,751 rows, 276,751 keys).
+
+The differences:
 
 - The emulator starts in the raining state, so it always emits the first minute. The device emits a minute only
   after it has detected rain.
