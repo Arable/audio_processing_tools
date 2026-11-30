@@ -72,10 +72,15 @@ audio_processing_tools PR #7 (merged 2026-11-30 as `bb0d6d7`) moved all of these
 version 1.1.0 is the first with the firmware bins.
 
 The ADSE `dsd_from_raw_audio` cache is keyed by S3 key only, and `dsd_from_audio_keys(reprocess=False)` returns
-cached rows as they are. As of 2026-11-30 it holds 276,751 rows, all written 2023-11 to 2025-06 by `raw-audio-tools`
-(`dsd_emulator_version` 0.0.28.dev0 to 1.0.10), whose emulator uses the true spacing. So every cached row has the old
-bins, and rows written from 1.1.0 onward will have the new ones. Filter on `dsd_emulator_version` or pass
-`reprocess=True`. An editable install reports the new version only after a reinstall (`uv sync`).
+cached rows as they are. It holds 276,751 rows, written 2023-11 to 2025-06 by `raw-audio-tools`
+(`dsd_emulator_version` 0.0.28.dev0 to 1.0.10), whose emulator uses the true spacing. On 2026-11-30 the 77,580 rows
+with a rain/no-rain label in `device_audio_rain_classification` were recomputed from the audio with the firmware bins
+and rewritten as `dsd_emulator_version` 1.1.0. The other 199,171 rows still have the old bins. Filter on
+`dsd_emulator_version` or pass `reprocess=True`. An editable install reports the new version only after a reinstall
+(`uv sync`).
+
+On those labelled rows the firmware bins change `weighted_dsd_sum` by ×1.021 on rain clips and ×0.956 on no-rain
+clips (pooled), so rain/no-rain separation improves slightly.
 
 ## 2. Band noise estimation and suppression
 
