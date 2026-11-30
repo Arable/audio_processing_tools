@@ -106,14 +106,14 @@ exactly.
 | Sample scaling | Firmware divides by `INT_MAX_16` = 32767; `pcm_to_float` by 32768 | As above |
 | float32 arithmetic | `arm_rfft_fast_f32` + `arm_cmplx_mag_f32`, float32 sums and `logf` vs float64 | No change beyond the scaling: 0 peak indices, 2 of 171,000 FFT-window bytes. Rounding is estimated with a float32 `scipy.fft`, not CMSIS |
 | PFT slots | Same rules: 30 slots of 2 s, most frequent peak index, ties go to the lowest index, empty slot = 0. Firmware slots are aligned to GMT seconds and written after the next frame; emulator slots are aligned to the clip start | Moving the slot boundaries by 1 frame (46 ms) changes 1.3% of slots (3.4% on rain clips); by 2 frames, 2.2% (5.6%). The rain model doesn't use PFT |
-| Minute alignment | Device minute = GMT tick to tick; emulator starts at the first sample of the clip and labels the row with the end of the minute, as `dsd_raw` does. The 3 s rain check in the last 3 s of the minute matches `wait_for_rain` | Under 0.3% of a minute's frames, from command delay |
+| Minute alignment | Device minute = GMT tick to tick. `process_audio_file_dsd` runs the emulator with `ts=0`, so its minute and PFT slots start at the recording's first sample, and the row is labelled start + 1 min (end of minute, as in `dsd_raw`). The 3 s rain check in the last 3 s of the minute matches `wait_for_rain` | For a recording that starts on the minute: under 0.3% of a minute's frames, from command delay. 30,367 of the 276,751 cache keys (11%) don't start on the minute; for those the emulator's window and slots are shifted by that offset |
 
 Known differences that don't affect the cached data (it uses only the first 60 s of each recording):
 
 - The emulator starts in the raining state, so it always emits the first minute. The device emits a minute only
   after it has detected rain.
-- For a recording longer than 60 s whose first minute is dry, the emulator emits a row from the 3 s check; the
-  device uploads nothing for that minute.
+- When a dry minute is followed by a completed 3 s check, i.e. a recording that runs past 120 s, the emulator
+  emits a row for that check even if it finds no rain; the device uploads nothing for that minute.
 
 **Upload decoding.** Firmware builds the 132-byte `dsd` record `0x1A01`: 32 `uint16` loudness counts, then 30 PFT
 bytes at offset 64, then 38 FFT bytes at offset 94 (`SCALE_DSD_HISTOGRAM` is off in `scr.h`). device-data-parser
