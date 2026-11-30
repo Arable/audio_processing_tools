@@ -69,10 +69,13 @@ more than the rain band:
 
 audio_processing_tools PR #7 (merged 2026-11-30 as `bb0d6d7`) moved all of these to firmware's integer DF
 (`firmware_df` / `legacy_band_bins` in `band_noise_estimator.py`), and both reject `fs < n_fft`. Package
-version 0.2.0 is the first with the firmware bins. The `dsd_from_raw_audio` cache is keyed by S3 key only, and
-`dsd_from_audio_keys(reprocess=False)` returns cached rows as they are, so it can mix old-bin and new-bin rows. Its
-`dsd_emulator_version` column tells them apart: 0.1.0 means the old bins (apart from anything written from
-`bb0d6d7` itself before the bump). An editable install reports the new version only after a reinstall (`uv sync`).
+version 1.1.0 is the first with the firmware bins.
+
+The ADSE `dsd_from_raw_audio` cache is keyed by S3 key only, and `dsd_from_audio_keys(reprocess=False)` returns
+cached rows as they are. As of 2026-11-30 it holds 276,751 rows, all written 2023-11 to 2025-06 by `raw-audio-tools`
+(`dsd_emulator_version` 0.0.28.dev0 to 1.0.10), whose emulator uses the true spacing. So every cached row has the old
+bins, and rows written from 1.1.0 onward will have the new ones. Filter on `dsd_emulator_version` or pass
+`reprocess=True`. An editable install reports the new version only after a reinstall (`uv sync`).
 
 ## 2. Band noise estimation and suppression
 
