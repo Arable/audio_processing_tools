@@ -187,8 +187,7 @@ params > defaults. **Modes:** full (detection + suppression); `classifier_only_m
   2.2.0.16 / 2.2.4.16: `rain_frame_classifier.py` (`td_gate_threshold` 3.7, `new_rain_mode3_flux_min` 3.5),
   `rain_signal_processor.py` (`clip_rain_min_frames` 2), and `tests/edge/rain_detection/conftest.py`. For release 1,
   pass the three values explicitly: the two thresholds in `params["detector"]` and `clip_rain_min_frames` at the top
-  level. The golden baselines in rain_anomaly_analysis still use release 1. Note that `conftest.py` uses
-  `q = 0.30`, not firmware's 0.25.
+  level. Note that `conftest.py` uses `q = 0.30`, not firmware's 0.25.
 
 ## 4. Firmware alignment and parity
 
