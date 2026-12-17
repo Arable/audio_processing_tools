@@ -11,6 +11,8 @@ from .band_noise_estimator import (
     BandNoiseEstimatorConfig,
     NoiseFrameDetectorConfig,
     NoiseGateConfig,
+    cm4_set_b,
+    cm4_setting_name,
 )
 
 class BandNoiseEstimatorProcessor:
@@ -38,7 +40,8 @@ class BandNoiseEstimatorProcessor:
 
         Also supports nested detector and noise-gate overrides via dotted keys:
           det.M_db, det.N_db, det.D_db, det.k_subframes, det.primary_hz, det.rain_bands_hz
-          gate.gate_mode, gate.crest_c, gate.k_post, ... (NoiseGateConfig; presets CM4_FIRST_SETTING, CM4_LEGACY)
+          gate.gate_mode, gate.crest_c, gate.k_post, ... (NoiseGateConfig; presets CM4_LEGACY = the default,
+          CM4_FIRST_SETTING = the new firmware's default). results/state["cm4_setting"] names what ran.
         Unknown det./gate. keys raise, so a misspelt Set B field cannot fall back to its default silently.
         """
         cfg = BandNoiseEstimatorConfig()
@@ -149,10 +152,15 @@ class BandNoiseEstimatorProcessor:
             "total_energy_mean": 0.0,
         }
 
+        # Which CM4 setting ran: "legacy" (today's firmware, the default), "first_setting" or "custom".
+        cm4_setting = cm4_setting_name(cfg)
+        set_b = cm4_set_b(cfg)
+
         if n_frames == 0:
             results = {
                 "processor": self.name,
                 "mode": self.mode,
+                "cm4_setting": cm4_setting,
                 "n_frames": 0,
                 "M_clean_med": np.nan,
                 "M_clean_fft_med": np.nan,
@@ -166,6 +174,8 @@ class BandNoiseEstimatorProcessor:
             state: Dict[str, Any] = {
                 "processor": self.name,
                 "mode": self.mode,
+                "cm4_setting": cm4_setting,
+                "cm4_set_b": set_b,
                 "times_s": times_s,
                 "M_band": np.zeros(0, dtype=dtype),
                 "E_band": np.zeros(0, dtype=dtype),
@@ -254,6 +264,7 @@ class BandNoiseEstimatorProcessor:
         results = {
             "processor": self.name,
             "mode": self.mode,  # kept for backward compatibility
+            "cm4_setting": cm4_setting,
             "n_frames": int(n_frames),
             "M_clean_med": float(np.median(M_clean)),
             "M_clean_fft_med": float(np.median(M_clean_fft)),
@@ -269,6 +280,8 @@ class BandNoiseEstimatorProcessor:
         state: Dict[str, Any] = {
             "processor": self.name,
             "mode": self.mode,
+            "cm4_setting": cm4_setting,
+            "cm4_set_b": set_b,
             "times_s": times_s,
 
             "M_band": M_band,

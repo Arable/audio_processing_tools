@@ -161,11 +161,14 @@ This is a different, narrower module from CM7's spectral noise processor
   presumably computed from the raw DSD (not checked).
 - *Python:* `BandNoiseEstimator` is standalone. `RainDetectorProcessor` and `estimate_rain_from_audio()`
   don't use it; it is the reference implementation used for parity and offline evaluation.
-- *Defaults (since 2026-12-17):* Python's defaults are the **first setting** of the CM4 measurement proposal
-  (rev 9), the compiled default of the new firmware: the ncrest learning gate (section 2.2.1), q 0.45,
-  `k_post` 3 and HPF droop correction. pluvira `master` (today's firmware) is the **legacy preset**,
-  `CM4_LEGACY` in `band_noise_estimator.py`: G0 gate, q 0.30, no droop correction. The new firmware
-  selects it with one OTA Set B command (0x0210 rev 20). Pass `CM4_LEGACY` to reproduce today's device.
+- *Settings:* Python's defaults are today's firmware (pluvira `master`), the **legacy preset** `CM4_LEGACY`
+  in `band_noise_estimator.py`: G0 gate, q 0.30, no droop correction. The CM4 measurement proposal (rev 9)
+  changes this in a new firmware whose compiled default is the **first setting**, `CM4_FIRST_SETTING`: the
+  ncrest learning gate (section 2.2.1), q 0.45, `k_post` 3 and HPF droop correction; the legacy preset stays
+  selectable by one OTA Set B command (0x0210 rev 20). In Python the new logic runs only when asked for:
+  pass `CM4_FIRST_SETTING` (or set `gate.*` fields). Every `BandNoiseEstimatorProcessor` result names what
+  ran in `cm4_setting` (`"legacy"`, `"first_setting"` or `"custom"`), and the state holds the Set B values
+  (`cm4_set_b`). The Python default moves to the first setting when that firmware ships.
 
 ### 2.1 Frame decision (`NoiseFrameDetector`)
 
@@ -186,7 +189,7 @@ The rain bands summed for trigger 1 are the five CM7 mode bands (450–650, 800�
 2350–2550, 3150–3350 Hz), combined into one value: this is a rain/no-rain gate, not a per-band noise
 estimate. Two legacy triggers (`use_dE_over_Ehpf`, `use_D_trigger`) exist but are off.
 
-This mask (called G0) decides learning in the legacy preset. In the first setting (the default) the ncrest
+This mask (called G0) decides learning in the legacy preset (the default). In the first setting the ncrest
 gate of section 2.2.1 decides instead; G0 still runs and still gives `fft_rain_frame`.
 
 The whole-frame flag `fft_rain_frame` acts through this learning mask and, only when the optional
@@ -198,7 +201,7 @@ so there a change in the rain-frame fraction is not by itself a change in measur
 
 - Non-rain subframe energies go into a ring buffer of length `W` (30). A subframe is only learned if
   it isn't masked as rain (unless `learn_during_rain` / `force_learn_all` are set, for experiments).
-- After `W_min` (10) valid entries, the noise estimate is the `q`-quantile (0.45; legacy 0.30) of the buffer,
+- After `W_min` (10) valid entries, the noise estimate is the `q`-quantile (0.30; first setting 0.45) of the buffer,
   optionally EMA-smoothed with `ema_alpha`. The default `ema_alpha = 1.0` means no smoothing.
 - **TTL:** entries older than `noise_buffer_ttl_frames` (200) expire, so the estimate can't stay pinned
   to stale contents during long rain.
@@ -262,8 +265,8 @@ The bins match but the input doesn't: `M_band_fft` is computed from the 350 Hz h
 400 Hz and less above it, so without correction `M_band_fft` (and therefore `M_clean_fft`) reads slightly
 low against the raw path at the bottom of the band.
 
-**Droop correction** (`gate.droop_corr`, on in the first setting, off in the legacy preset) divides each
-band bin's magnitude by the HPF's `|H(f)|` before the band sum. It is applied as one factor per frame,
+**Droop correction** (`gate.droop_corr`; off by default and in the legacy preset, on in the first setting)
+divides each band bin's magnitude by the HPF's `|H(f)|` before the band sum. It is applied as one factor per frame,
 `droop_ratio = Σ |X_k| / |H_k| ÷ Σ |X_k|` over the band bins, to `M_band_fft` and `M_clean_fft`. The
 detector, buffer and gain are unchanged. `droop_ratio` is in the frame output and processor state.
 
@@ -279,16 +282,18 @@ Use True for firmware parity vectors.
   cleared once per report interval with `read_and_reset_energy_stats()` (once a minute on the device).
 - `BandNoiseEstimatorProcessor`: wraps the estimator for `audio_processing_framework`. It takes a mono
   array and a params dict (nested `det.*` and `gate.*` overrides allowed; an unknown `gate.*` key raises;
-  presets `CM4_FIRST_SETTING` and `CM4_LEGACY` are params dicts), frames at `hop == frame_len` (required:
+  presets `CM4_FIRST_SETTING` and `CM4_LEGACY` are params dicts; `results` and `state` carry `cm4_setting`,
+  `state` also `cm4_set_b`), frames at `hop == frame_len` (required:
   IIR state carries across frames), and returns `(results_dict, state_dict)`. `state_dict` has per-frame
   arrays of the `BandNoiseFrameOut` fields (`M_band`, `E_band`, `N_E`, `subE`, `G_mag`, `M_clean`,
   `M_clean_fft`, …), and `results_dict` has summary medians; the energy stats appear once, as a
   cumulative snapshot under `state["energy_stats"]`.
 
-### 2.6 Configuration (Python default = new firmware's compiled default)
+### 2.6 Configuration (Python default = firmware value today)
 
-Rows without a legacy value are the same in both. "Set B" = OTA 0x0210 rev 20 Set B field (new firmware,
-not in pluvira `master`).
+Python defaults are pluvira `master`'s values (the legacy preset). Where the first setting (`CM4_FIRST_SETTING`,
+the new firmware's compiled default) differs, its value is given in brackets. "Set B" = OTA 0x0210 rev 20 Set B
+field (new firmware, not in pluvira `master`).
 
 | Python (`BandNoiseEstimatorConfig` / `.det` / `.gate`) | Firmware (`band_noise_dsd.h`) | Value | Effect |
 |---|---|---|---|
@@ -296,7 +301,7 @@ not in pluvira `master`).
 | `hp_cutoff_hz`, `hp_order`; `bpf_order` | `s_hpf_coeffs`, BPF coefficients in `band_noise_dsd.c` | 350 Hz, 4; 4 | Butterworth HPF (broadband loudness) and 400–700 Hz BPF, precomputed SOS |
 | `frame_len`, `subframe_len`, `subhop` | `BAND_NOISE_FRAME_LEN`, `_SUB_LEN`, `_SUBHOP` | 512, 128, 128 | Frame / subframe layout (4 subframes) |
 | `W` / `W_min` | `BAND_NOISE_W` / `_W_MIN` | 30 / 10 | Ring buffer length / warm-up |
-| `q` | `BAND_NOISE_Q`; Set B `band_noise_q` | 0.45 (legacy 0.30) | Noise quantile |
+| `q` | `BAND_NOISE_Q`; Set B `band_noise_q` | 0.30 (first setting 0.45) | Noise quantile |
 | `ema_alpha` | `BAND_NOISE_EMA_ALPHA` | 1.0 | Quantile smoothing (1.0 = none) |
 | `noise_buffer_ttl_frames` | `BAND_NOISE_BUFFER_TTL_FRAMES` | 200 | Max entry age |
 | `beta` | `BAND_NOISE_BETA`; Set B `beta` | 1.0 | Oversubtraction |
@@ -309,12 +314,12 @@ not in pluvira `master`).
 | `det.band_rise_db` / `det.excess_rise_db` | `BAND_RAIN_BAND_RISE_DB` / `_EXCESS_RISE_DB` | 6 / 3 dB | Time-domain onset trigger |
 | `det.k_subframes` | `BAND_RAIN_HOLD_SUBFRAMES` | 2 | Hold after a trigger |
 | `det.min_Ehpf` / `det.min_Eband` | `BAND_RAIN_MIN_EHPF` / `_MIN_EBAND` | 1e-10 / 1e-12 | Floors for dB rises |
-| `gate.gate_mode` | Set B `gate_mode` | `"ncrest"` (legacy `"g0"`) | Which mask decides learning |
-| `gate.crest_c` | Set B `crest_c` | 2.4 (legacy off) | ncrest threshold |
+| `gate.gate_mode` | Set B `gate_mode` | `"g0"` (first setting `"ncrest"`) | Which mask decides learning |
+| `gate.crest_c` | Set B `crest_c` | off (first setting 2.4) | ncrest threshold |
 | `gate.warmup_crest` | Set B `warmup_crest` | 3.4 | Warm-up and stale-guard crest |
-| `gate.stale_k` | Set B `stale_k` | 4.0 (legacy 0) | Stale-floor guard (0 = off); window 8 subframes, fixed |
-| `gate.k_post` | Set B `k_post` | 3 (legacy 0) | Hold after a flagged window |
-| `gate.droop_corr` | Set B `droop_corr` | on (legacy off) | HPF droop correction of the band bins |
+| `gate.stale_k` | Set B `stale_k` | 0 (first setting 4.0) | Stale-floor guard (0 = off); window 8 subframes, fixed |
+| `gate.k_post` | Set B `k_post` | 0 (first setting 3) | Hold after a flagged window |
+| `gate.droop_corr` | Set B `droop_corr` | off (first setting on) | HPF droop correction of the band bins |
 | `gate.hold_db_per_sub`, `gate.k_max` | Set B, same names | 0, 0 | Adaptive hold (off) |
 | `gate.mt_db`, `gate.mt_win`, `gate.mt_rank` | Set B, same names | 0, 8, 1 | Minimum tracking (off) |
 | `fw_zero_filter_state` | firmware always zeroes | False | Filter state after reset |
@@ -322,9 +327,9 @@ not in pluvira `master`).
 ## 3. Evaluated behaviour
 
 Offline results from rain_anomaly_analysis (DS-36 wind work and the CM4 parameter assessment, HW3.0
-recordings), all for today's firmware, i.e. the legacy preset (G0, q 0.30); results for the first setting are
-in the CM4 measurement proposal. They describe the noise estimator's response, not verified loss or gain of true rain: the
-recordings carry their own native noise, and there is no clean-rain reference.
+recordings), all for today's firmware, i.e. the legacy preset and Python default (G0, q 0.30); results for the
+first setting are in the CM4 measurement proposal. They describe the noise estimator's response, not verified
+loss or gain of true rain: the recordings carry their own native noise, and there is no clean-rain reference.
 
 - **Firmware defaults vs the old notebook overrides.** The overrides used in early test notebooks
   (rise 8/4 dB, `smooth_N_E`, W 28, EMA 0.25, TTL 28 and others) were never ported to firmware. The two

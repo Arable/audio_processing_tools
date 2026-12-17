@@ -1,6 +1,7 @@
 """CM4 noise-learning gate (NoiseGateConfig / NcrestLearningGate), HPF droop correction and fw_zero_filter_state.
 
-Defaults are the firmware first setting (OTA Set B TRIAL_B); CM4_LEGACY is today's behaviour (pluvira master).
+Defaults are today's behaviour (CM4_LEGACY, pluvira master); CM4_FIRST_SETTING (OTA Set B TRIAL_B, the new
+firmware's compiled default) turns the new logic on.
 Frame-by-frame parity with the rain_anomaly_analysis reference (cm4_gated_noise.py @ 5b6feee) and bit-identity of
 CM4_LEGACY with the pre-gate code were checked on real clips outside this suite (see the PR).
 """
@@ -19,6 +20,7 @@ from audio_processing_tools.edge.band_noise_estimator import (
     BandNoiseEstimatorConfig,
     NcrestLearningGate,
     NoiseGateConfig,
+    cm4_setting_name,
 )
 from audio_processing_tools.edge.band_noise_processor import BandNoiseEstimatorProcessor
 
@@ -29,8 +31,16 @@ SUB = 128
 FW = {"sample_rate": FS, "hop": N, "dtype": "float32"}
 
 
+FIRST_GATE = {k.split(".", 1)[1]: v for k, v in CM4_FIRST_SETTING.items() if k.startswith("gate.")}
+
+
+def _first_cfg(**kw) -> BandNoiseEstimatorConfig:
+    """BandNoiseEstimatorConfig at the first setting (q 0.45, ncrest gate, droop on)."""
+    return BandNoiseEstimatorConfig(q=CM4_FIRST_SETTING["q"], gate=NoiseGateConfig(**FIRST_GATE), **kw)
+
+
 def _gate(**kw) -> NcrestLearningGate:
-    return NcrestLearningGate(NoiseGateConfig(**kw), subframes_per_frame=S)
+    return NcrestLearningGate(NoiseGateConfig(**{**FIRST_GATE, **kw}), subframes_per_frame=S)
 
 
 def _noise(n: int, seed: int = 0, scale: float = 0.01) -> np.ndarray:
@@ -48,21 +58,53 @@ def _clip(seed: int = 0) -> np.ndarray:
 
 # ---------------------------------------------------------------- presets / defaults
 
-def test_defaults_are_the_first_setting():
+def test_defaults_are_todays_behaviour():
     cfg = BandNoiseEstimatorConfig()
     g = cfg.gate
-    assert (cfg.q, cfg.beta) == (0.45, 1.0)
-    assert (g.mode, g.crest_c, g.k_post, g.warmup_crest, g.stale_k, g.droop_corr) == ("ncrest", 2.4, 3, 3.4, 4.0, True)
+    assert (cfg.q, cfg.beta) == (0.30, 1.0)
+    assert (g.mode, g.crest_c, g.k_post, g.warmup_crest, g.stale_k, g.droop_corr) == ("g0", None, 0, 3.4, 0.0, False)
     assert (g.hold_db_per_sub, g.k_max, g.mt_db, g.mt_win, g.mt_rank) == (0.0, 0, 0.0, 8, 1)
     assert cfg.fw_zero_filter_state is False
+    est = BandNoiseEstimator(cfg)
+    assert est.gate is None and est.inv_h is None
+    assert cm4_setting_name(cfg) == "legacy"
 
 
-def test_default_run_equals_first_setting_preset():
+def test_first_setting_preset_turns_new_logic_on():
+    cfg = BandNoiseEstimatorProcessor()._build_config({**FW, **CM4_FIRST_SETTING})
+    est = BandNoiseEstimator(cfg)
+    assert est.gate is not None and est.inv_h is not None and cfg.q == 0.45
+    assert cm4_setting_name(cfg) == "first_setting"
     x = _clip()
-    _, a = BandNoiseEstimatorProcessor().run(x, dict(FW))
-    _, b = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING})
-    for k in ("M_clean_fft", "M_band_fft", "N_sub", "rain_submask", "droop_ratio"):
-        np.testing.assert_array_equal(a[k], b[k])
+    _, a = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING})
+    _, b = BandNoiseEstimatorProcessor().run(x, dict(FW))
+    assert a["cm4_setting"] == "first_setting" and b["cm4_setting"] == "legacy"
+    assert np.all(a["droop_ratio"] > 1.0)
+    assert not np.array_equal(a["rain_submask"], b["rain_submask"])
+
+
+@pytest.mark.parametrize("params,name", [
+    ({}, "legacy"),
+    (dict(CM4_LEGACY), "legacy"),
+    ({"gate.crest_c": 2.4, "gate.k_post": 3}, "legacy"),           # ncrest-only fields have no effect under G0
+    ({"q": 0.31}, "custom"),
+    ({"gate.droop_corr": True}, "custom"),
+    (dict(CM4_FIRST_SETTING), "first_setting"),
+    ({**CM4_FIRST_SETTING, "gate.gate_mode": 1}, "first_setting"),
+    ({**CM4_FIRST_SETTING, "gate.mt_win": 4}, "first_setting"),     # minimum tracking off: window has no effect
+    ({**CM4_FIRST_SETTING, "gate.k_post": 2}, "custom"),
+    ({**CM4_FIRST_SETTING, "beta": 0.9}, "custom"),
+])
+def test_cm4_setting_label(params, name):
+    res, st = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **params})
+    assert res["cm4_setting"] == st["cm4_setting"] == name
+    assert st["cm4_set_b"]["q"] == st["config"].q
+    assert set(st["cm4_set_b"]) == set(CM4_LEGACY)
+
+
+def test_cm4_setting_label_without_frames():
+    res, st = BandNoiseEstimatorProcessor().run(np.zeros(100, dtype=np.float32), {**FW, **CM4_FIRST_SETTING})
+    assert res["n_frames"] == 0 and res["cm4_setting"] == st["cm4_setting"] == "first_setting"
 
 
 GOLDEN = Path(__file__).parent / "data" / "band_noise_legacy_golden.npz"
@@ -70,14 +112,15 @@ GOLDEN = Path(__file__).parent / "data" / "band_noise_legacy_golden.npz"
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_legacy_preset_matches_pre_gate_outputs(dtype):
-    """CM4_LEGACY reproduces the pre-gate code exactly. The golden file holds origin/main 7c15068's default outputs
-    (G0, q 0.30, no droop) on _clip(0); regenerate only from pre-gate code."""
+    """The default and CM4_LEGACY reproduce the pre-gate code exactly. The golden file holds origin/main 7c15068's
+    default outputs (G0, q 0.30, no droop) on _clip(0); regenerate only from pre-gate code."""
     golden = np.load(GOLDEN)
-    _, st = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **CM4_LEGACY, "dtype": dtype})
     keys = sorted({k.split("/", 1)[1] for k in golden.files})
     assert {"M_band_fft", "M_clean_fft", "N_sub", "rain_submask"} <= set(keys)
-    for k in keys:
-        np.testing.assert_array_equal(st[k], golden[f"{dtype}/{k}"], err_msg=k)
+    for params in ({}, dict(CM4_LEGACY)):
+        _, st = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **params, "dtype": dtype})
+        for k in keys:
+            np.testing.assert_array_equal(st[k], golden[f"{dtype}/{k}"], err_msg=k)
     assert golden[f"{dtype}/rain_submask"].any() and not golden[f"{dtype}/rain_submask"].all()
     assert np.all(st["droop_ratio"] == 1.0)
     est = BandNoiseEstimator(BandNoiseEstimatorProcessor()._build_config({**FW, **CM4_LEGACY}))
@@ -86,7 +129,7 @@ def test_legacy_preset_matches_pre_gate_outputs(dtype):
 
 def test_first_setting_differs_from_legacy():
     golden = np.load(GOLDEN)
-    _, st = BandNoiseEstimatorProcessor().run(_clip(), dict(FW))
+    _, st = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **CM4_FIRST_SETTING})
     assert not np.array_equal(st["M_clean_fft"], golden["float32/M_clean_fft"])
 
 
@@ -227,7 +270,7 @@ def test_reset_clears_gate_state():
 
 
 def test_estimator_feeds_previous_frame_floor_and_floor_reset_rewarms():
-    est = BandNoiseEstimator(BandNoiseEstimatorConfig(dtype=np.float32))
+    est = BandNoiseEstimator(_first_cfg(dtype=np.float32))
     x = _clip()
     for i in range(40):
         est.process_frame(x[i * N:(i + 1) * N])
@@ -241,8 +284,7 @@ def test_estimator_feeds_previous_frame_floor_and_floor_reset_rewarms():
 # ---------------------------------------------------------------- droop correction
 
 def test_droop_ratio_matches_hpf_response():
-    cfg = BandNoiseEstimatorConfig(dtype=np.float64)
-    est = BandNoiseEstimator(cfg)
+    est = BandNoiseEstimator(_first_cfg(dtype=np.float64))
     assert (est.band_b0, est.band_b1) == (20, 33)
     f = np.arange(20, 34) * FS / N
     hpf = spsig.butter(4, 350.0, btype="highpass", fs=FS, output="sos")
@@ -250,8 +292,9 @@ def test_droop_ratio_matches_hpf_response():
     assert np.all(est.inv_h >= 1.0)
 
     x = _clip(1)
-    _, on = BandNoiseEstimatorProcessor().run(x, {**FW, "dtype": "float64"})
-    _, off = BandNoiseEstimatorProcessor().run(x, {**FW, "dtype": "float64", "gate.droop_corr": False})
+    _, on = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING, "dtype": "float64"})
+    _, off = BandNoiseEstimatorProcessor().run(
+        x, {**FW, **CM4_FIRST_SETTING, "dtype": "float64", "gate.droop_corr": False})
     r = on["droop_ratio"]
     assert np.all(r > 1.0) and np.all(r <= est.inv_h.max())
     np.testing.assert_allclose(on["M_band_fft"], off["M_band_fft"] * r, rtol=1e-12)
@@ -310,21 +353,20 @@ def test_fw_zero_filter_state_after_reset():
 ])
 def test_gate_config_rejects(kw):
     with pytest.raises(ValueError):
-        NoiseGateConfig(**kw).validate()
+        NoiseGateConfig(**{**FIRST_GATE, **kw}).validate()
 
 
 @pytest.mark.parametrize("mode,name", [(0, "g0"), (1, "ncrest"), ("g0", "g0"), ("ncrest", "ncrest")])
 def test_gate_mode_accepts_firmware_codes(mode, name):
-    g = NoiseGateConfig(gate_mode=mode)
+    g = NoiseGateConfig(**{**FIRST_GATE, "gate_mode": mode})
     g.validate()
     assert g.mode == name
 
 
 def test_ncrest_needs_tiling_subframes():
     with pytest.raises(ValueError, match="tile"):
-        BandNoiseEstimatorConfig(subframe_len=256, subhop=128).validate()
-    BandNoiseEstimatorConfig(subframe_len=256, subhop=128, gate=NoiseGateConfig(**{
-        k.split(".", 1)[1]: v for k, v in CM4_LEGACY.items() if k.startswith("gate.")})).validate()
+        _first_cfg(subframe_len=256, subhop=128).validate()
+    BandNoiseEstimatorConfig(subframe_len=256, subhop=128).validate()   # legacy (G0) has no such limit
 
 
 def test_processor_rejects_unknown_gate_key():

@@ -366,9 +366,10 @@ _GATE_MODES = {0: "g0", 1: "ncrest", "g0": "g0", "ncrest": "ncrest"}
 class NoiseGateConfig:
     """
     CM4 noise-learning options. Field names follow the firmware's OTA Set B (schema 2, CM4 measurement proposal
-    rev 9); `q` and `beta` (also Set B fields) are on BandNoiseEstimatorConfig. The defaults are the first
-    setting, the compiled default of the new firmware (with BandNoiseEstimatorConfig's q 0.45, beta 1.0). Today's
-    behaviour (pluvira master) is the legacy preset CM4_LEGACY below, as firmware selects it by a Set B command.
+    rev 9); `q` and `beta` (also Set B fields) are on BandNoiseEstimatorConfig. The defaults are the legacy
+    preset, today's firmware (pluvira master), so existing callers are unchanged. The new logic runs only when
+    asked for: pass CM4_FIRST_SETTING (the compiled default of the new firmware) or set gate fields. Every
+    BandNoiseEstimatorProcessor result names the setting that ran (`cm4_setting`, see cm4_setting_name()).
 
     gate_mode      "g0" (or 0): NoiseFrameDetector's mask decides which subframes are learned (today).
                    "ncrest" (or 1): the noise-referenced crest gate below decides; NoiseFrameDetector still runs
@@ -399,12 +400,12 @@ class NoiseGateConfig:
     frame (firmware 512 / 128 / 128). Arithmetic is float64, as in the rain_anomaly_analysis reference
     (scripts/rain_measurement/cm4_noise_gate/cm4_gated_noise.py @ 5b6feee) this was ported from.
     """
-    gate_mode: str = "ncrest"
-    crest_c: Optional[float] = 2.4
+    gate_mode: str = "g0"
+    crest_c: Optional[float] = None
     warmup_crest: float = 3.4
-    stale_k: float = 4.0
-    k_post: int = 3
-    droop_corr: bool = True
+    stale_k: float = 0.0
+    k_post: int = 0
+    droop_corr: bool = False
     hold_db_per_sub: float = 0.0
     k_max: int = 0
     mt_db: float = 0.0
@@ -449,7 +450,8 @@ class NoiseGateConfig:
 # Firmware Set B presets as BandNoiseEstimatorProcessor params (OTA rev 20, schema 2; rain_anomaly_analysis
 # scripts/ota/ota_rain_cmd.py LEGACY_B / TRIAL_B). Each sets every Set B field, so it gives the same configuration
 # whatever the defaults are.
-# Legacy preset: today's behaviour (pluvira master): G0 gate, q 0.30, beta 1.0, droop off, every new option off.
+# Legacy preset: today's behaviour (pluvira master) and this module's default: G0 gate, q 0.30, beta 1.0,
+# droop off, every new option off.
 CM4_LEGACY = MappingProxyType({
     "q": 0.30,
     "beta": 1.0,
@@ -465,7 +467,7 @@ CM4_LEGACY = MappingProxyType({
     "gate.mt_win": 8,
     "gate.mt_rank": 1,
 })
-# First setting (TRIAL_B, measurement proposal rev 9): the compiled default of the new firmware and of this module.
+# First setting (TRIAL_B, measurement proposal rev 9): the compiled default of the new firmware. Opt-in here.
 CM4_FIRST_SETTING = MappingProxyType({
     "q": 0.45,
     "beta": 1.0,
@@ -481,6 +483,40 @@ CM4_FIRST_SETTING = MappingProxyType({
     "gate.mt_win": 8,
     "gate.mt_rank": 1,
 })
+
+
+def cm4_set_b(cfg: "BandNoiseEstimatorConfig") -> dict:
+    """The Set B values of a config, keyed as the presets are (q, beta, gate.*)."""
+    out = {"q": float(cfg.q), "beta": float(cfg.beta)}
+    for k in NoiseGateConfig.__dataclass_fields__:
+        out[f"gate.{k}"] = getattr(cfg.gate, k)
+    return out
+
+
+def cm4_setting_name(cfg: "BandNoiseEstimatorConfig") -> str:
+    """'legacy' or 'first_setting' when the config's Set B values equal that preset, else 'custom'.
+
+    Compares the effective values (gate_mode 0/1 = 'g0'/'ncrest'; options that are off compare as off), so a run
+    labelled 'legacy' ran today's logic and one labelled 'first_setting' ran the new firmware's default.
+    """
+    def norm(d: dict) -> dict:
+        d = dict(d)
+        d["gate.gate_mode"] = _GATE_MODES[d["gate.gate_mode"]]
+        d["gate.droop_corr"] = bool(d["gate.droop_corr"])
+        if d["gate.gate_mode"] == "g0":                     # the ncrest gate's fields have no effect
+            for k in ("crest_c", "warmup_crest", "stale_k", "k_post", "hold_db_per_sub", "k_max", "mt_db",
+                      "mt_win", "mt_rank"):
+                d.pop(f"gate.{k}")
+        elif not d["gate.mt_db"]:                           # minimum tracking off
+            d.pop("gate.mt_win")
+            d.pop("gate.mt_rank")
+        return d
+
+    have = norm(cm4_set_b(cfg))
+    for name, preset in (("legacy", CM4_LEGACY), ("first_setting", CM4_FIRST_SETTING)):
+        if have == norm(preset):
+            return name
+    return "custom"
 
 
 class NcrestLearningGate:
@@ -683,7 +719,7 @@ class BandNoiseEstimatorConfig:
     # new non-rain samples arrive. This prevents stale noise estimates from being
     # held indefinitely when most frames are masked as rain. Set <=0 to disable.
     noise_buffer_ttl_frames: int = 200
-    q: float = 0.45      # quantile (Set B band_noise_q; first setting 0.45, legacy preset / pluvira master 0.30)
+    q: float = 0.3       # quantile (Set B band_noise_q; legacy preset / pluvira master 0.30, first setting 0.45)
     ema_alpha: float = 1  # smoothing on quantile result
 
     # Suppression (Wiener-like)
@@ -726,7 +762,7 @@ class BandNoiseEstimatorConfig:
 
     # detector config
     det: NoiseFrameDetectorConfig = field(default_factory=NoiseFrameDetectorConfig)
-    # CM4 noise-learning gate (defaults = the firmware first setting; CM4_LEGACY = today's behaviour)
+    # CM4 noise-learning gate (defaults = today's behaviour, CM4_LEGACY; CM4_FIRST_SETTING = new firmware default)
     gate: NoiseGateConfig = field(default_factory=NoiseGateConfig)
 
     def validate(self) -> None:

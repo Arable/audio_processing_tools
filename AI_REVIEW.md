@@ -6,14 +6,17 @@ each finding and what was done. Full reviewer output is not kept here.
 ## CM4 noise-learning gate (branch `vo/cm4-noise-gate`)
 
 Port of rain_anomaly_analysis `scripts/rain_measurement/cm4_noise_gate/cm4_gated_noise.py` @ `5b6feee` into
-`BandNoiseEstimator`, with the firmware first setting (OTA 0x0210 rev 20 Set B, CM4 proposal rev 9) as the default
-and today's behaviour as `CM4_LEGACY`.
+`BandNoiseEstimator`. Final state: defaults = today's behaviour (`CM4_LEGACY`); the firmware first setting (OTA 0x0210
+rev 20 Set B compiled default, CM4 proposal rev 9) is the opt-in preset `CM4_FIRST_SETTING`; every result names the
+setting that ran (`cm4_setting`). The first commit had the first setting as the default (see round 1 and the
+2026-12-17 decision below).
 
 ### Round 1 (2026-12-17, Codex `codex review --uncommitted`)
 
-- [P1] Keep legacy behaviour as the default, citing the 2026-12-16 handoff. **Rejected:** superseded by the user's
-  decision (2026-12-17) to follow the proposal, whose compiled default is the first setting. The side point that
-  overlapping subframes now need `gate.gate_mode="g0"` is true; the error message says so and the PR notes it.
+- [P1] Keep legacy behaviour as the default, citing the 2026-12-16 handoff. **Rejected at first** (the user had
+  asked to follow the proposal, whose firmware compiled default is the first setting), **then adopted** after the
+  2026-12-17 decision below. Its side point (overlapping subframes would need `gate_mode="g0"`) no longer applies to
+  the default.
 - [P2] Droop correction designed its own HPF from the unclipped cutoff, unlike `_design_hpf()` (crash at Nyquist,
   wrong factors just below it). **Fixed:** same normalised cutoff for both. Reference parity re-run: still exact.
 - [P2] The legacy test compared the code with itself. **Fixed:** frozen `origin/main` (`7c15068`) outputs in
@@ -32,10 +35,31 @@ and today's behaviour as `CM4_LEGACY`.
 No findings in the gate change. Three findings in untracked `audio_processing_tools/backend/` (out of scope, as in
 round 2).
 
+### Round 4 (2026-12-17, `/code-review high` on PR #12, separate agent, at `4391280`)
+
+No important findings (nits and pre-existing issues not requested). The out-of-scope `backend/` findings of rounds 2
+and 3 go in a separate PR (user decision).
+
+### Decision 2026-12-17: legacy defaults, setting named in every result
+
+Discussed with the user after round 4: whichever set is the default, one group of callers must be explicit (old
+scripts meaning "today's firmware", or evaluations of the new logic). Chosen: defaults = today's firmware (what devices
+run; old calls unchanged), `CM4_FIRST_SETTING` opt-in, and `results` / `state` `cm4_setting` = `"legacy"` /
+`"first_setting"` / `"custom"` (effective Set B values; fields with no effect are ignored) plus `state["cm4_set_b"]`.
+rain_anomaly_analysis will validate the new logic through a wrapper that applies the preset and checks the label.
+Tests updated (default = frozen pre-gate outputs; label cases); real-clip parity re-run, all exact.
+
+### Round 5 (2026-12-17, Codex `codex review --uncommitted`, legacy-defaults change)
+
+No findings in the change ("consistent with intended behaviour"). Findings again only in untracked `backend/`
+(classifier return unpacking, integer frame classes used as a mask, peak fields read from the wrong level): for the
+separate PR.
+
 ### Parity checks run alongside (not in the test suite)
 
 45 field clips (30 ds36 rain, 15 ds36 gust; rain_anomaly_analysis `p1/splits.csv`), firmware params (float32,
-hop 512): `CM4_LEGACY` vs `origin/main` defaults, and 9 configurations vs the reference (first setting, first
+hop 512): `CM4_LEGACY` and the plain default vs `origin/main` defaults, and 9 configurations vs the
+reference (first setting, first
 setting via preset, legacy + droop, adaptive hold, minimum tracking, W 4 / rank 3 with guard off, beta 0.9,
 `fw_zero_filter_state`). All fields bit-identical (`M_band_fft`, `M_clean_fft`, `N_sub`, `N_E`, `rain_submask`,
 `fft_rain_frame`, `M_clean`, `G_mag`, `subE`, `E_band`).
