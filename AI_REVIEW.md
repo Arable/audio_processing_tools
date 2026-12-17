@@ -72,8 +72,9 @@ rain / non-rain frame selection falls back to all frames): for the separate PR.
 ### Parity checks run alongside (not in the test suite)
 
 45 field clips (30 ds36 rain, 15 ds36 gust; rain_anomaly_analysis `p1/splits.csv`), firmware params (float32,
-hop 512): `CM4_LEGACY` and the plain default vs `origin/main` defaults, and 9 configurations vs the
-reference (first setting, first
-setting via preset, legacy + droop, adaptive hold, minimum tracking, W 4 / rank 3 with guard off, beta 0.9,
-`fw_zero_filter_state`). All fields bit-identical (`M_band_fft`, `M_clean_fft`, `N_sub`, `N_E`, `rain_submask`,
-`fft_rain_frame`, `M_clean`, `G_mag`, `subE`, `E_band`).
+hop 512), all fields compared (`M_band_fft`, `M_clean_fft`, `N_sub`, `N_E`, `rain_submask`, `fft_rain_frame`,
+`M_clean`, `G_mag`, `subE`, `E_band`). All bit-identical:
+- the plain default and `CM4_LEGACY` vs `origin/main` defaults;
+- this branch vs the reference in 9 configurations (first setting, first setting via preset, legacy + droop,
+  adaptive hold, minimum tracking, W 4 / rank 3 with guard off, beta 0.9, `fw_zero_filter_state`);
+- the reference run on this branch vs the reference on `origin/main` (7 configurations).
