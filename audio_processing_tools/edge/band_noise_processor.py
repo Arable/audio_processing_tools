@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
 from typing import Any, Dict, Tuple
 import numpy as np
 
@@ -9,6 +10,7 @@ from .band_noise_estimator import (
     BandNoiseEstimator,
     BandNoiseEstimatorConfig,
     NoiseFrameDetectorConfig,
+    NoiseGateConfig,
 )
 
 class BandNoiseEstimatorProcessor:
@@ -34,8 +36,10 @@ class BandNoiseEstimatorProcessor:
         Build BandNoiseEstimatorConfig from params dict.
         We accept both 'fs' and framework-style 'sample_rate'.
 
-        Also supports nested detector overrides via dotted keys:
+        Also supports nested detector and noise-gate overrides via dotted keys:
           det.M_db, det.N_db, det.D_db, det.k_subframes, det.primary_hz, det.rain_bands_hz
+          gate.gate_mode, gate.crest_c, gate.k_post, ... (NoiseGateConfig; presets CM4_FIRST_SETTING, CM4_LEGACY)
+        Unknown det./gate. keys raise, so a misspelt Set B field cannot fall back to its default silently.
         """
         cfg = BandNoiseEstimatorConfig()
         # Backward compat: older BandNoiseEstimatorConfig may not have det yet.
@@ -56,6 +60,12 @@ class BandNoiseEstimatorProcessor:
                 subk = k.split(".", 1)[1]
                 if hasattr(cfg.det, subk):
                     setattr(cfg.det, subk, v)
+                continue
+            if k.startswith("gate."):
+                subk = k.split(".", 1)[1]
+                if subk not in {f.name for f in fields(NoiseGateConfig)}:
+                    raise ValueError(f"unknown noise-gate parameter {k!r}")
+                setattr(cfg.gate, subk, v)
                 continue
 
             if hasattr(cfg, k):
@@ -172,6 +182,7 @@ class BandNoiseEstimatorProcessor:
                 "M_clean_fft": np.zeros(0, dtype=dtype),
                 "E_band_fft": np.zeros(0, dtype=dtype),
                 "E_hpf": np.zeros(0, dtype=dtype),
+                "droop_ratio": np.zeros(0, dtype=np.float64),
                 "config": cfg,
                 "energy_stats": empty_energy_stats,
             }
@@ -192,6 +203,7 @@ class BandNoiseEstimatorProcessor:
         M_clean_fft = np.zeros(n_frames, dtype=dtype)
         E_band_fft = np.zeros(n_frames, dtype=dtype)
         E_hpf = np.zeros(n_frames, dtype=dtype)
+        droop_ratio = np.ones(n_frames, dtype=np.float64)
 
         fft_rain_frame = np.zeros(n_frames, dtype=bool)
 
@@ -221,6 +233,7 @@ class BandNoiseEstimatorProcessor:
             M_clean_fft[i] = out.M_clean_fft
             E_band_fft[i] = out.E_band_fft
             E_hpf[i] = out.E_hpf
+            droop_ratio[i] = out.droop_ratio
 
             # Defensive shape checks (helps catch config / estimator mismatches)
             if out.subE.shape[0] != S:
@@ -274,6 +287,7 @@ class BandNoiseEstimatorProcessor:
             "M_clean_fft": M_clean_fft,
             "E_band_fft": E_band_fft,
             "E_hpf": E_hpf,
+            "droop_ratio": droop_ratio,
 
             "config": cfg,
             "energy_stats": energy_stats,

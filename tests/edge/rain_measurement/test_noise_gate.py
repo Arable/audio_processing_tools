@@ -1,0 +1,332 @@
+"""CM4 noise-learning gate (NoiseGateConfig / NcrestLearningGate), HPF droop correction and fw_zero_filter_state.
+
+Defaults are the firmware first setting (OTA Set B TRIAL_B); CM4_LEGACY is today's behaviour (pluvira master).
+Frame-by-frame parity with the rain_anomaly_analysis reference (cm4_gated_noise.py @ 5b6feee) and bit-identity of
+CM4_LEGACY with the pre-gate code were checked on real clips outside this suite (see the PR).
+"""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import scipy.signal as spsig
+
+from audio_processing_tools.edge.band_noise_estimator import (
+    CM4_FIRST_SETTING,
+    CM4_LEGACY,
+    STALE_WIN,
+    BandNoiseEstimator,
+    BandNoiseEstimatorConfig,
+    NcrestLearningGate,
+    NoiseGateConfig,
+)
+from audio_processing_tools.edge.band_noise_processor import BandNoiseEstimatorProcessor
+
+FS = 11162
+N = 512
+S = 4
+SUB = 128
+FW = {"sample_rate": FS, "hop": N, "dtype": "float32"}
+
+
+def _gate(**kw) -> NcrestLearningGate:
+    return NcrestLearningGate(NoiseGateConfig(**kw), subframes_per_frame=S)
+
+
+def _noise(n: int, seed: int = 0, scale: float = 0.01) -> np.ndarray:
+    return scale * np.random.default_rng(seed).standard_normal(n)
+
+
+def _clip(seed: int = 0) -> np.ndarray:
+    """10 s of noise with a few short 550 Hz bursts (drop-like events)."""
+    x = _noise(FS * 10, seed)
+    t = np.arange(48)
+    for start in (30_000, 60_000, 90_000):
+        x[start:start + 48] += 0.4 * np.sin(2 * np.pi * 550 * t / FS) * np.exp(-t / 12)
+    return x.astype(np.float32)
+
+
+# ---------------------------------------------------------------- presets / defaults
+
+def test_defaults_are_the_first_setting():
+    cfg = BandNoiseEstimatorConfig()
+    g = cfg.gate
+    assert (cfg.q, cfg.beta) == (0.45, 1.0)
+    assert (g.mode, g.crest_c, g.k_post, g.warmup_crest, g.stale_k, g.droop_corr) == ("ncrest", 2.4, 3, 3.4, 4.0, True)
+    assert (g.hold_db_per_sub, g.k_max, g.mt_db, g.mt_win, g.mt_rank) == (0.0, 0, 0.0, 8, 1)
+    assert cfg.fw_zero_filter_state is False
+
+
+def test_default_run_equals_first_setting_preset():
+    x = _clip()
+    _, a = BandNoiseEstimatorProcessor().run(x, dict(FW))
+    _, b = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING})
+    for k in ("M_clean_fft", "M_band_fft", "N_sub", "rain_submask", "droop_ratio"):
+        np.testing.assert_array_equal(a[k], b[k])
+
+
+GOLDEN = Path(__file__).parent / "data" / "band_noise_legacy_golden.npz"
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_legacy_preset_matches_pre_gate_outputs(dtype):
+    """CM4_LEGACY reproduces the pre-gate code exactly. The golden file holds origin/main 7c15068's default outputs
+    (G0, q 0.30, no droop) on _clip(0); regenerate only from pre-gate code."""
+    golden = np.load(GOLDEN)
+    _, st = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **CM4_LEGACY, "dtype": dtype})
+    keys = sorted({k.split("/", 1)[1] for k in golden.files})
+    assert {"M_band_fft", "M_clean_fft", "N_sub", "rain_submask"} <= set(keys)
+    for k in keys:
+        np.testing.assert_array_equal(st[k], golden[f"{dtype}/{k}"], err_msg=k)
+    assert golden[f"{dtype}/rain_submask"].any() and not golden[f"{dtype}/rain_submask"].all()
+    assert np.all(st["droop_ratio"] == 1.0)
+    est = BandNoiseEstimator(BandNoiseEstimatorProcessor()._build_config({**FW, **CM4_LEGACY}))
+    assert est.gate is None and est.inv_h is None and est.cfg.q == 0.30
+
+
+def test_first_setting_differs_from_legacy():
+    golden = np.load(GOLDEN)
+    _, st = BandNoiseEstimatorProcessor().run(_clip(), dict(FW))
+    assert not np.array_equal(st["M_clean_fft"], golden["float32/M_clean_fft"])
+
+
+def test_presets_set_every_gate_field():
+    names = {f"gate.{k}" for k in NoiseGateConfig.__dataclass_fields__}
+    for preset in (CM4_LEGACY, CM4_FIRST_SETTING):
+        assert names <= set(preset)
+
+
+# ---------------------------------------------------------------- ncrest gate
+
+def test_warmup_uses_plain_crest():
+    """N = 0: a window is flagged when max|x| / rms > warmup_crest, whatever crest_c is."""
+    flat = np.ones(N)                                     # crest 1 everywhere
+    spike = np.ones(N)
+    spike[200] = 20.0                                     # subframe 1; windows (0,1) and (1,2) crest ~ 14
+    g = _gate(k_post=0)
+    assert not g.mask(flat, 0.0).any() and g.warm
+    g = _gate(k_post=0)
+    np.testing.assert_array_equal(g.mask(spike, 0.0), [True, True, True, False])
+    g = _gate(k_post=0, warmup_crest=30.0)                # above the spike's crest: nothing flagged
+    assert not g.mask(spike, 0.0).any()
+
+
+def _sine(amp: float = 0.01) -> tuple[np.ndarray, float]:
+    """A steady 550 Hz tone and the per-subframe noise floor N_sub that matches it (ncrest ~ 1, never flagged)."""
+    x = amp * np.sin(2 * np.pi * 550 * np.arange(N) / FS)
+    return x, SUB * amp * amp / 2.0
+
+
+def test_ncrest_is_referenced_to_previous_floor():
+    """For zero-mean audio ncrest^2 = peak^2 / (mean x^2 + N^2): the same peak is flagged over a low floor and not
+    over a high one."""
+    x, _ = _sine(1.0)
+    x[300] = 3.0                                          # plain crest ~4.2 in windows (1,2) and (2,3)
+    g = _gate(k_post=0, stale_k=0.0)
+    np.testing.assert_array_equal(g.mask(x, 1e-6 * SUB), [False, True, True, True])
+    assert not g.warm
+    g = _gate(k_post=0, stale_k=0.0)
+    assert not g.mask(x, 4.0 * SUB).any()                 # N = 2: ncrest = 3 / sqrt(0.5 + 4) ~ 1.4 < 2.4
+
+
+def test_stale_guard_needs_plain_crest():
+    """When every recent subframe is > stale_k x N_sub, a window also needs plain crest > warmup_crest."""
+    quiet, _ = _sine(1.0)
+    tiny = 1e-6                                           # far below the signal: the floor is out of date
+    x = quiet.copy()
+    x[300] = 2.2                                          # plain crest ~3.1: above crest_c 2.4, below warmup_crest 3.4
+
+    def second_frame(gate, frame):
+        assert not gate.mask(quiet, tiny).any()          # fills the STALE_WIN history (crest 1.41)
+        return gate.mask(frame, tiny)
+
+    assert second_frame(_gate(k_post=0, stale_k=0.0), x).any()        # guard off: flagged
+    assert not second_frame(_gate(k_post=0, stale_k=4.0), x).any()   # guard on: vetoed by plain crest
+    x2 = quiet.copy()
+    x2[300] = 6.0                                         # plain crest well above 3.4: flagged again
+    assert second_frame(_gate(k_post=0, stale_k=4.0), x2).any()
+
+
+def test_stale_guard_waits_for_full_history():
+    quiet, _ = _sine(1.0)
+    x = quiet.copy()
+    x[300] = 2.2
+    assert STALE_WIN == 8
+    # first frame: 4 subframes of history (< STALE_WIN), so the guard is not active yet
+    assert _gate(k_post=0, stale_k=4.0).mask(x, 1e-6).any()
+
+
+def test_k_post_carries_into_next_frame():
+    quiet, n_sub = _sine()
+    g = _gate(k_post=3, stale_k=0.0)
+    assert not g.mask(quiet, n_sub).any()
+    first = quiet.copy()
+    first[300] += 1.0                                     # subframe 2 -> windows (1,2), (2,3); hold 3 past the end
+    np.testing.assert_array_equal(g.mask(first, n_sub), [False, True, True, True])
+    assert g.carry == 3
+    m = g.mask(quiet, n_sub)                              # quiet next frame: only the carried subframes are marked
+    np.testing.assert_array_equal(m, [True, True, True, False])
+    assert g.carry == 0
+    assert not g.mask(quiet, n_sub).any()
+
+
+def test_straddling_window_vetoes_only_this_frame():
+    """A burst in frame 1's last subframe is seen again by frame 2's window over (frame 1 last, frame 2 first)."""
+    quiet, n_sub = _sine()
+    g = _gate(k_post=0, stale_k=0.0)
+    first = quiet.copy()
+    first[-20] += 1.0
+    np.testing.assert_array_equal(g.mask(first, n_sub), [False, False, True, True])
+    np.testing.assert_array_equal(g.mask(quiet, n_sub), [True, False, False, False])
+    g = _gate(k_post=0, stale_k=0.0)
+    g.mask(quiet, n_sub)
+    x = quiet.copy()
+    x[5] += 1.0                                           # burst at the start of frame 2: windows (prev,0) and (0,1)
+    np.testing.assert_array_equal(g.mask(x, n_sub), [True, True, False, False])
+
+
+def test_adaptive_hold_uses_k_post_as_minimum():
+    """hold = clip(ceil(L / D), k_post, k_max), L = the window's larger subframe energy above the floor in dB."""
+    quiet, n_sub = _sine()
+    x = quiet.copy()
+    x[10] += 1.0                                          # subframe 0, ~22 dB above the floor
+
+    def run(**kw):
+        g = _gate(stale_k=0.0, **kw)
+        g.mask(quiet, n_sub)
+        return g.mask(x, n_sub), g.carry
+
+    m, carry = run(k_post=1, hold_db_per_sub=5.0, k_max=4)   # ceil(22 / 5) = 5 -> k_max 4
+    assert m.all() and carry == 2                         # window (0,1) marks subframes 0..1 + 4 = 0..5
+    m, carry = run(k_post=1, hold_db_per_sub=5.0, k_max=2)
+    assert m.all() and carry == 0                         # capped at 2: 0..3
+    m, carry = run(k_post=1, hold_db_per_sub=100.0, k_max=4) # ceil(0.2) = 1 = k_post
+    np.testing.assert_array_equal(m, [True, True, True, False])
+    m, carry = run(k_post=3, hold_db_per_sub=100.0, k_max=4) # below the minimum: k_post 3
+    assert m.all() and carry == 1
+
+
+def test_minimum_tracking_keeps_out_loud_subframes():
+    n_sub = 1.0
+    g = _gate(k_post=0, stale_k=0.0, crest_c=1e3, mt_db=6.0, mt_win=4, mt_rank=1)
+    quiet = _noise(N, 9, 1e-2)
+    assert not g.mask(quiet, n_sub).any()
+    loud = quiet.copy()
+    loud[SUB * 3:] *= 10.0                                # subframe 3: +20 dB over the recent minimum
+    np.testing.assert_array_equal(g.mask(loud, n_sub), [False, False, False, True])
+
+
+def test_reset_clears_gate_state():
+    g = _gate(k_post=3, stale_k=0.0)
+    x = _noise(N, 10, 1e-2)
+    x[-20] += 1.0
+    g.mask(x, 1e-4 * SUB)
+    assert g.carry and g.prev is not None
+    g.reset()
+    assert g.carry == 0 and g.prev is None and g.ehist.size == 0
+
+
+def test_estimator_feeds_previous_frame_floor_and_floor_reset_rewarms():
+    est = BandNoiseEstimator(BandNoiseEstimatorConfig(dtype=np.float32))
+    x = _clip()
+    for i in range(40):
+        est.process_frame(x[i * N:(i + 1) * N])
+    assert est.n_sub_prev > 0 and not est.gate.warm
+    est.reset_noise_estimator()
+    assert est.n_sub_prev == 0.0
+    est.process_frame(x[40 * N:41 * N])
+    assert est.gate.warm
+
+
+# ---------------------------------------------------------------- droop correction
+
+def test_droop_ratio_matches_hpf_response():
+    cfg = BandNoiseEstimatorConfig(dtype=np.float64)
+    est = BandNoiseEstimator(cfg)
+    assert (est.band_b0, est.band_b1) == (20, 33)
+    f = np.arange(20, 34) * FS / N
+    hpf = spsig.butter(4, 350.0, btype="highpass", fs=FS, output="sos")
+    np.testing.assert_allclose(est.inv_h, 1.0 / np.abs(spsig.sosfreqz(hpf, worN=f, fs=FS)[1]))
+    assert np.all(est.inv_h >= 1.0)
+
+    x = _clip(1)
+    _, on = BandNoiseEstimatorProcessor().run(x, {**FW, "dtype": "float64"})
+    _, off = BandNoiseEstimatorProcessor().run(x, {**FW, "dtype": "float64", "gate.droop_corr": False})
+    r = on["droop_ratio"]
+    assert np.all(r > 1.0) and np.all(r <= est.inv_h.max())
+    np.testing.assert_allclose(on["M_band_fft"], off["M_band_fft"] * r, rtol=1e-12)
+    np.testing.assert_array_equal(on["N_sub"], off["N_sub"])           # detector, buffer and gain are unchanged
+    np.testing.assert_array_equal(on["G_mag"], off["G_mag"])
+    np.testing.assert_allclose(on["M_clean_fft"], off["M_clean_fft"] * r, rtol=1e-12)
+
+
+# ---------------------------------------------------------------- filter state
+
+def test_fw_zero_filter_state_after_reset():
+    x = _clip(2) + np.float32(0.05)                       # offset, so the seeded and zero starts differ
+    est = BandNoiseEstimator(BandNoiseEstimatorConfig(dtype=np.float32, fw_zero_filter_state=True))
+    a = est.process_frame(x[:N])
+    est.process_frame(x[N:2 * N])
+    est.reset()
+    assert est._need_zi_seed
+    b = est.process_frame(x[:N])
+    assert a.E_hpf == b.E_hpf and a.E_band == b.E_band  # zero state again after reset()
+
+    est_seed = BandNoiseEstimator(BandNoiseEstimatorConfig(dtype=np.float32))
+    c = est_seed.process_frame(x[:N])
+    assert c.E_band != a.E_band
+
+    zero = BandNoiseEstimator(BandNoiseEstimatorConfig(dtype=np.float32, fw_zero_filter_state=True))
+    zero.process_frame(np.zeros(N, dtype=np.float32))
+    assert zero.hpf_zi is not None and not np.any(zero.hpf_zi) and not np.any(zero.bpf_zi)
+
+
+# ---------------------------------------------------------------- validation
+
+@pytest.mark.parametrize("kw", [
+    dict(gate_mode="g1"),
+    dict(gate_mode=True),
+    dict(gate_mode=2),
+    dict(crest_c=None),
+    dict(crest_c=1.0),
+    dict(warmup_crest=1.0),
+    dict(k_post=-1),
+    dict(mt_win=5),
+    dict(mt_win=10),
+    dict(mt_rank=0),
+    dict(mt_rank=4),
+    dict(mt_db=-1.0),
+    dict(k_max=2),                                        # k_max without adaptive hold
+    dict(hold_db_per_sub=5.0, k_post=1, k_max=5),         # k_max <= 4
+    dict(hold_db_per_sub=5.0, k_post=0, k_max=4),         # minimum hold >= 1
+    dict(hold_db_per_sub=5.0, k_post=3, k_max=2),
+    dict(gate_mode="g0", crest_c=None, mt_db=6.0),       # options that need the ncrest gate
+    dict(k_post=-0.5),                                    # counts must be integers, not truncated
+    dict(k_post=2.0),
+    dict(k_post=True),
+    dict(mt_win=4.9),
+    dict(mt_rank=1.9),
+    dict(hold_db_per_sub=5.0, k_post=1, k_max=3.5),
+])
+def test_gate_config_rejects(kw):
+    with pytest.raises(ValueError):
+        NoiseGateConfig(**kw).validate()
+
+
+@pytest.mark.parametrize("mode,name", [(0, "g0"), (1, "ncrest"), ("g0", "g0"), ("ncrest", "ncrest")])
+def test_gate_mode_accepts_firmware_codes(mode, name):
+    g = NoiseGateConfig(gate_mode=mode)
+    g.validate()
+    assert g.mode == name
+
+
+def test_ncrest_needs_tiling_subframes():
+    with pytest.raises(ValueError, match="tile"):
+        BandNoiseEstimatorConfig(subframe_len=256, subhop=128).validate()
+    BandNoiseEstimatorConfig(subframe_len=256, subhop=128, gate=NoiseGateConfig(**{
+        k.split(".", 1)[1]: v for k, v in CM4_LEGACY.items() if k.startswith("gate.")})).validate()
+
+
+def test_processor_rejects_unknown_gate_key():
+    with pytest.raises(ValueError, match="unknown noise-gate parameter"):
+        BandNoiseEstimatorProcessor().run(_clip(), {**FW, "gate.crest": 2.4})
