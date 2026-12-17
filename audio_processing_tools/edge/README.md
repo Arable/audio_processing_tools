@@ -127,9 +127,9 @@ Production configuration (`use_noise_psd_norm=1`, `use_td_prefilter=1`, `use_flu
 ## 7. Known non-parity and open items
 
 - **Python defaults vs firmware:** `td_feature_timing_mode` defaults to `"offline"` (firmware is causal);
-  `tests/edge/rain_detection/conftest.py` uses `q = 0.30` (firmware 0.25); NCL thresholds are release 1,
-  as in `edge` `master`/2.2.203.14. NCL build 2.2.204.14 (release 2) is reportedly on four devices; see
-  [rain_detection_ncl.md §3](../../docs/rain_detection_ncl.md).
+  `tests/edge/rain_detection/conftest.py` uses `q = 0.30` (firmware 0.25); NCL thresholds are release 2,
+  as in noisecl Release-2.2.204.14 (firmware bundles 2.2.0.16 / 2.2.4.16), while `edge` `master`/2.2.203.14
+  still hardcode release 1; see [rain_detection_ncl.md §3](../../docs/rain_detection_ncl.md).
 - **Streaming `process_audio_frame()`** differs from the batch path (which matches firmware) on 5.6 % of
   set_1000 clip decisions. Most of that comes from the 1-frame TD lag and pre-filter warm-up: ungated
   streaming already differs on 5.4 %, and its rain-gated noise learning (firmware doesn't gate) adds
