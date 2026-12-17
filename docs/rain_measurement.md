@@ -167,7 +167,8 @@ This is a different, narrower module from CM7's spectral noise processor
   ncrest learning gate (section 2.2.1), q 0.45, `k_post` 3 and HPF droop correction; the legacy preset stays
   selectable by one OTA Set B command (0x0210 rev 20). In Python the new logic runs only when asked for:
   pass `CM4_FIRST_SETTING` (or set `gate.*` fields). Every `BandNoiseEstimatorProcessor` result names what
-  ran in `cm4_setting` (`"legacy"`, `"first_setting"` or `"custom"`), and the state holds the Set B values
+  ran in `cm4_setting`: `"legacy"` or `"first_setting"` when the Set B values equal that preset and every
+  other setting is at its default (precision aside), otherwise `"custom"`. The state also holds the Set B values
   (`cm4_set_b`). The Python default moves to the first setting when that firmware ships.
 
 ### 2.1 Frame decision (`NoiseFrameDetector`)

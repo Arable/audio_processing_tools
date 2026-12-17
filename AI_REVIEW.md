@@ -69,6 +69,25 @@ reference's config; its `inv_h` would also have switched this class's droop corr
 No findings in the change ("rename appears consistent"). Findings again only in untracked `backend/` (adds: an empty
 rain / non-rain frame selection falls back to all frames): for the separate PR.
 
+### Round 7 (2026-12-17, Codex `codex review --base origin/main` on the whole PR at `a13659d`)
+
+No actionable correctness regressions (legacy defaults kept; gate, reset, droop and preset labels covered by tests).
+
+### Round 8 (2026-12-17, `/code-review high` on PR #12 at `a13659d`, separate agent)
+
+- [important] `cm4_setting` compared only the Set B fields, so e.g. `{**CM4_FIRST_SETTING, "force_learn_all": True}`
+  or a changed `det.M_db` was still labelled `"first_setting"`; a wrapper's label check would pass on other logic.
+  **Fixed:** any non-Set-B estimator or detector field away from its default gives `"custom"` (only `dtype` and the
+  detector's derived `fs` / `n_fft` are not compared); 6 label cases added; docs updated.
+
+### Self-check against the proposal's algorithm spec (2026-12-17)
+
+The spec fixes the warm-up hold at 2 subframes when the adaptive hold is on, whatever `k_post` is (as in the
+evaluated reference, whose `k_post` default was 2). The port used `k_post`, so the encoder's `ADAPTIVE_B` (`k_post` 1)
+held 1 in warm-up. The earlier parity run had passed `k_post=1` to the reference too and missed it. **Fixed:**
+`ADAPTIVE_WARMUP_HOLD = 2`; 2 tests. On 45 clips `ADAPTIVE_B` and `MINTRACK_B` now equal the reference as
+evaluated (`k_post` 2, `k_min` 1) exactly. First setting unaffected (adaptive hold off).
+
 ### Parity checks run alongside (not in the test suite)
 
 45 field clips (30 ds36 rain, 15 ds36 gust; rain_anomaly_analysis `p1/splits.csv`), firmware params (float32,
@@ -77,4 +96,5 @@ hop 512), all fields compared (`M_band_fft`, `M_clean_fft`, `N_sub`, `N_E`, `rai
 - the plain default and `CM4_LEGACY` vs `origin/main` defaults;
 - this branch vs the reference in 9 configurations (first setting, first setting via preset, legacy + droop,
   adaptive hold, minimum tracking, W 4 / rank 3 with guard off, beta 0.9, `fw_zero_filter_state`);
-- the reference run on this branch vs the reference on `origin/main` (7 configurations).
+- the reference run on this branch vs the reference on `origin/main` (7 configurations);
+- `ADAPTIVE_B` and `MINTRACK_B` (encoder) vs the reference as evaluated (`k_post` 2, `k_min` 1).

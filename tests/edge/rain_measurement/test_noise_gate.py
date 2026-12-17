@@ -94,6 +94,12 @@ def test_first_setting_preset_turns_new_logic_on():
     ({**CM4_FIRST_SETTING, "gate.mt_win": 4}, "first_setting"),     # minimum tracking off: window has no effect
     ({**CM4_FIRST_SETTING, "gate.k_post": 2}, "custom"),
     ({**CM4_FIRST_SETTING, "beta": 0.9}, "custom"),
+    ({**CM4_FIRST_SETTING, "force_learn_all": True}, "custom"),    # settings outside Set B count too
+    ({**CM4_FIRST_SETTING, "det.M_db": 8.0}, "custom"),
+    ({**CM4_FIRST_SETTING, "fw_zero_filter_state": True}, "custom"),
+    ({"noise_buffer_ttl_frames": 100}, "custom"),
+    ({"learn_during_rain": True}, "custom"),
+    ({**CM4_FIRST_SETTING, "dtype": "float64"}, "first_setting"),  # precision only
 ])
 def test_cm4_setting_label(params, name):
     res, st = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **params})
@@ -265,6 +271,24 @@ def test_adaptive_hold_uses_k_post_as_minimum():
     np.testing.assert_array_equal(m, [True, True, True, False])
     m, carry = run(k_post=3, hold_db_per_sub=100.0, k_max=4) # below the minimum: k_post 3
     assert m.all() and carry == 1
+
+
+@pytest.mark.parametrize("k_post", [1, 3])
+def test_adaptive_hold_warmup_is_fixed_two(k_post):
+    """In warm-up the adaptive hold is a fixed 2 subframes whatever k_post is (CM4 proposal, algorithm spec)."""
+    spike = np.ones(N)
+    spike[10] = 20.0                                      # subframe 0: windows (0,1) flagged, hold 2 -> 0..3
+    g = _gate(k_post=k_post, hold_db_per_sub=5.0, k_max=4, stale_k=0.0)
+    np.testing.assert_array_equal(g.mask(spike, 0.0), [True, True, True, True])
+    assert g.warm and g.carry == 0
+    spike2 = np.ones(N)
+    spike2[400] = 20.0                                    # subframe 3: window (2,3), hold 2 -> carry 2
+    g = _gate(k_post=k_post, hold_db_per_sub=5.0, k_max=4, stale_k=0.0)
+    g.mask(spike2, 0.0)
+    assert g.carry == 2
+    g = _gate(k_post=k_post, stale_k=0.0)                 # fixed hold: warm-up uses k_post
+    g.mask(spike2, 0.0)
+    assert g.carry == k_post
 
 
 def test_minimum_tracking_keeps_out_loud_subframes():

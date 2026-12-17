@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from types import MappingProxyType
 from typing import Optional, Tuple
 
@@ -358,6 +358,9 @@ class NoiseFrameDetector:
 # ----------------------------
 # Minimum-subframe-energy window of the stale-floor guard, in subframes (fixed in firmware).
 STALE_WIN = 8
+# Hold after a flagged window during warm-up when the adaptive hold is on (CM4 proposal: "a fixed 2 subframes,
+# whatever k_post is, as in the evaluated reference"). With the fixed hold, warm-up uses k_post.
+ADAPTIVE_WARMUP_HOLD = 2
 
 _GATE_MODES = {0: "g0", 1: "ncrest", "g0": "g0", "ncrest": "ncrest"}
 
@@ -387,6 +390,7 @@ class NoiseGateConfig:
     hold_db_per_sub, k_max
                    adaptive hold (0 = fixed k_post): hold = clip(ceil(L / hold_db_per_sub), k_post, k_max), L = the
                    window's larger subframe energy above the floor, in dB. Needs 1 <= k_post <= k_max <= 4.
+                   In warm-up (no floor yet) the hold is ADAPTIVE_WARMUP_HOLD (2) whatever k_post is.
     mt_db, mt_win, mt_rank
                    minimum tracking (mt_db = 0 = off): a subframe is learned only if its energy is
                    <= 10^(mt_db/10) x the mt_rank-th smallest of the last mt_win subframe energies (itself included).
@@ -493,12 +497,35 @@ def cm4_set_b(cfg: "BandNoiseEstimatorConfig") -> dict:
     return out
 
 
-def cm4_setting_name(cfg: "BandNoiseEstimatorConfig") -> str:
-    """'legacy' or 'first_setting' when the config's Set B values equal that preset, else 'custom'.
+def _non_set_b_at_defaults(cfg: "BandNoiseEstimatorConfig") -> bool:
+    """True when every field outside Set B (q, beta, gate) equals BandNoiseEstimatorConfig()'s, dtype excepted."""
+    ref = BandNoiseEstimatorConfig()
+    for f in fields(cfg):
+        if f.name in ("q", "beta", "gate", "dtype", "det"):
+            continue
+        if getattr(cfg, f.name) != getattr(ref, f.name):
+            return False
+    for f in fields(cfg.det):
+        if f.name in ("fs", "n_fft"):
+            continue
+        if getattr(cfg.det, f.name) != getattr(ref.det, f.name):
+            return False
+    return True
 
-    Compares the effective values (gate_mode 0/1 = 'g0'/'ncrest'; options that are off compare as off), so a run
-    labelled 'legacy' ran today's logic and one labelled 'first_setting' ran the new firmware's default.
+
+def cm4_setting_name(cfg: "BandNoiseEstimatorConfig") -> str:
+    """'legacy' or 'first_setting' when the config's Set B values equal that preset and every other setting is at
+    its default, else 'custom'.
+
+    Set B values are compared as they take effect (gate_mode 0/1 = 'g0'/'ncrest'; fields of options that are off are
+    ignored). Any other BandNoiseEstimatorConfig or detector field away from its default (W, TTL, force_learn_all,
+    det.M_db, fw_zero_filter_state, ...) gives 'custom'; only dtype and the detector's fs / n_fft (copied from the
+    estimator) are not compared. So a run labelled 'legacy' ran today's logic and one labelled 'first_setting' ran the
+    new firmware's default.
     """
+    if not _non_set_b_at_defaults(cfg):
+        return "custom"
+
     def norm(d: dict) -> dict:
         d = dict(d)
         d["gate.gate_mode"] = _GATE_MODES[d["gate.gate_mode"]]
@@ -565,7 +592,9 @@ class NcrestLearningGate:
         m = np.zeros(S + kmax + 2, dtype=bool)
         m[: min(self.carry, m.size)] = True
         hold = np.full(hit.size, int(g.k_post))
-        if adapt and not self.warm:                              # hold scaled to the window's height above the floor
+        if adapt and self.warm:                                  # no floor yet: fixed ADAPTIVE_WARMUP_HOLD (spec)
+            hold[:] = ADAPTIVE_WARMUP_HOLD
+        elif adapt:                                              # hold scaled to the window's height above the floor
             L = 10.0 * np.log10(np.maximum(np.maximum(e[:-1], e[1:]), 1e-30) / n_sub)
             hold = np.clip(np.ceil(L / g.hold_db_per_sub), int(g.k_post), int(g.k_max)).astype(int)
         for j in np.flatnonzero(hit):
