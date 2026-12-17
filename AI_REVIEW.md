@@ -175,6 +175,21 @@ HPF output only (`crest_signal` "hpf"), `crest_noise_ref` "band" only; "bpf" and
 Python, marked not in firmware. `CM4_FIRST_SETTING` moves (hpf, `crest_c` 3.7, `stale_k` 0) after the proposal update;
 then regenerate golden vectors and the docs' Set B table.
 
+### Change 2026-12-17: first setting moved to the HPF crest (approved; raa request, Codex 63.6)
+
+`CM4_FIRST_SETTING` = ncrest on the HPF output, band N, `crest_c` 3.7, `warmup_crest` 3.4, `stale_k` 0, `k_post` 3,
+q 0.45, droop on. The old setting (BPF 2.4, `stale_k` 4) stays as `CM4_FIRST_SETTING_BPF`, label
+`first_setting_bpf`. New golden `band_noise_first_setting_golden.npz` (both settings, synthetic clip): float64 from the
+raa reference @ `6be3651`, float32 = apt firmware precision (mask / `N_sub` / `N_E` / gain equal to the reference's
+float32 run; magnitudes within 3e-7, reference droop is float64). Gate unit tests keep the BPF fixture. raa
+`hpf_check` set on 45 field clips: float64 exact in all 6 schemes; float32 masks and `N_E` exact, `M_clean_fft`
+within 4.5e-7; float32 vs float64 decision flips 0 of 39,240 per scheme (threshold boundary). `stale_k` 4 vs 0 give
+identical outputs at crest 3.7 on the golden clip, as raa found; the label tells them apart.
+
+### Round 18 (2026-12-17, Codex `codex review --uncommitted`, first-setting move)
+
+No actionable findings.
+
 ### Parity checks run alongside (not in the test suite)
 
 45 field clips (30 ds36 rain, 15 ds36 gust; rain_anomaly_analysis `p1/splits.csv`), firmware params (float32,

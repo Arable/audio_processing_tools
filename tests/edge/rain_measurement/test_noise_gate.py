@@ -1,8 +1,10 @@
 """CM4 noise-learning gate (NoiseGateConfig / NcrestLearningGate), HPF droop correction, fw_zero_filter_state,
 pre-event cap and the debug_info NC-block counters.
 
-Defaults are today's behaviour (CM4_LEGACY, pluvira master); CM4_FIRST_SETTING (OTA Set B TRIAL_B, the new
-firmware's compiled default) turns the new logic on.
+Defaults are today's behaviour (CM4_LEGACY, pluvira master); CM4_FIRST_SETTING (approved 2026-12-17: HPF crest 3.7,
+stale guard off; the new firmware's compiled default) turns the new logic on. Gate unit tests run the band-pass crest
+(CM4_FIRST_SETTING_BPF, the historical first setting) so they can drive the gate from one signal; the HPF crest has
+its own tests.
 Frame-by-frame parity with the rain_anomaly_analysis reference (cm4_gated_noise.py @ 5b6feee) and bit-identity of
 CM4_LEGACY with the pre-gate code were checked on real clips outside this suite (see the PR).
 """
@@ -15,6 +17,7 @@ import scipy.signal as spsig
 
 from audio_processing_tools.edge.band_noise_estimator import (
     CM4_FIRST_SETTING,
+    CM4_FIRST_SETTING_BPF,
     CM4_LEGACY,
     STALE_WIN,
     BandNoiseEstimator,
@@ -33,12 +36,13 @@ SUB = 128
 FW = {"sample_rate": FS, "hop": N, "dtype": "float32"}
 
 
-FIRST_GATE = {k.split(".", 1)[1]: v for k, v in CM4_FIRST_SETTING.items() if k.startswith("gate.")}
+# gate unit tests: the band-pass crest (historical first setting), so mask() needs only the band-pass signal
+FIRST_GATE = {k.split(".", 1)[1]: v for k, v in CM4_FIRST_SETTING_BPF.items() if k.startswith("gate.")}
 
 
 def _first_cfg(**kw) -> BandNoiseEstimatorConfig:
-    """BandNoiseEstimatorConfig at the first setting (q 0.45, ncrest gate, droop on)."""
-    return BandNoiseEstimatorConfig(q=CM4_FIRST_SETTING["q"], gate=NoiseGateConfig(**FIRST_GATE), **kw)
+    """BandNoiseEstimatorConfig at the historical first setting (q 0.45, ncrest on the BPF output, droop on)."""
+    return BandNoiseEstimatorConfig(q=CM4_FIRST_SETTING_BPF["q"], gate=NoiseGateConfig(**FIRST_GATE), **kw)
 
 
 def _gate(dtype=np.float64, **kw) -> NcrestLearningGate:
@@ -735,11 +739,10 @@ def test_hpf_crest_needs_the_high_pass_filter():
 
 def test_hpf_crest_in_the_estimator():
     x = _clip(0)
-    _, bpf = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING})
-    res, hpf = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING, "gate.crest_signal": "hpf",
-                                                     "gate.crest_c": 3.7})
+    bres, bpf = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING, "gate.crest_signal": "bpf"})
+    res, hpf = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING})
     assert not np.array_equal(bpf["rain_submask"], hpf["rain_submask"])
-    assert res["cm4_setting"] == "custom"
+    assert res["cm4_setting"] == "first_setting" and bres["cm4_setting"] == "custom"
     for ref in ("none", "fixed", "ratio"):                    # every reference runs through the processor
         BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING, "gate.crest_signal": "hpf",
                                               "gate.crest_noise_ref": ref})
@@ -748,9 +751,54 @@ def test_hpf_crest_in_the_estimator():
 @pytest.mark.parametrize("extra,name", [
     ({"gate.crest_k": 5.0}, "first_setting"),                  # no effect unless crest_noise_ref is 'fixed'
     ({"gate.ratio_alpha": 0.5}, "first_setting"),              # no effect unless 'ratio'
-    ({"gate.crest_signal": "hpf"}, "custom"),
-    ({"gate.crest_signal": "hpf", "gate.crest_noise_ref": "none"}, "custom"),
+    ({"gate.crest_signal": "bpf"}, "custom"),                  # firmware ncrest is the HPF crest
+    ({"gate.crest_noise_ref": "none"}, "custom"),
+    ({"gate.stale_k": 4.0}, "custom"),
 ])
 def test_label_with_crest_options(extra, name):
     res, _ = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **CM4_FIRST_SETTING, **extra})
     assert res["cm4_setting"] == name
+
+
+def test_historical_first_setting_label_and_values():
+    """CM4_FIRST_SETTING_BPF is the pre-2026-12-17 first setting (BPF crest 2.4, stale 4); the approved one differs
+    only in the crest signal, crest_c and stale_k."""
+    assert cm4_setting_name(BandNoiseEstimatorProcessor()._build_config({**FW, **CM4_FIRST_SETTING_BPF})) == \
+        "first_setting_bpf"
+    diff = {k for k in CM4_FIRST_SETTING if CM4_FIRST_SETTING[k] != CM4_FIRST_SETTING_BPF[k]}
+    assert diff == {"gate.crest_signal", "gate.crest_c", "gate.stale_k"}
+    assert (CM4_FIRST_SETTING["gate.crest_signal"], CM4_FIRST_SETTING["gate.crest_noise_ref"],
+            CM4_FIRST_SETTING["gate.crest_c"], CM4_FIRST_SETTING["gate.stale_k"]) == ("hpf", "band", 3.7, 0.0)
+
+
+FIRST_GOLDEN = Path(__file__).parent / "data" / "band_noise_first_setting_golden.npz"
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("tag,preset,name", [
+    ("first", CM4_FIRST_SETTING, "first_setting"),
+    ("first_bpf", CM4_FIRST_SETTING_BPF, "first_setting_bpf"),
+])
+def test_first_setting_matches_reference_golden(dtype, tag, preset, name):
+    """CM4_FIRST_SETTING (HPF crest 3.7, stale 0) and the historical BPF fixture on _clip(0), against the frozen
+    vectors in FIRST_GOLDEN (C-port acceptance data):
+    - float64: equal to the rain_anomaly_analysis reference (cm4_gated_noise.py @ 6be3651, hpf_check schemes
+      'q0.45 k3 hpf3.7 noguard' / 'q0.45 k3', run on apt origin/main) exactly;
+    - float32: equal to apt's frozen firmware-precision outputs exactly, and to the reference's float32 run exactly in
+      mask, N_sub, N_E and gain; magnitudes within 1e-6 (the reference's droop factor is float64)."""
+    golden = np.load(FIRST_GOLDEN)
+    res, st = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **preset, "dtype": dtype})
+    assert res["cm4_setting"] == name
+    keys = sorted({k.split("/", 2)[2] for k in golden.files if k.startswith(f"{tag}/{dtype}/")})
+    assert {"M_band_fft", "M_clean_fft", "N_E", "rain_submask"} <= set(keys)
+    for k in keys:
+        np.testing.assert_array_equal(st[k], golden[f"{tag}/{dtype}/{k}"], err_msg=k)
+    m = golden[f"{tag}/{dtype}/rain_submask"]
+    assert m.any() and not m.all()
+    if dtype == "float32":
+        for k in keys:
+            r = golden[f"{tag}/ref_float32/{k}"]
+            if k in ("M_band_fft", "M_clean_fft"):
+                np.testing.assert_allclose(st[k], r, rtol=1e-6, err_msg=k)
+            else:
+                np.testing.assert_array_equal(st[k], r, err_msg=k)

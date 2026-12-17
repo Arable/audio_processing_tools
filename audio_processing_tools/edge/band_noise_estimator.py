@@ -384,7 +384,8 @@ class NoiseGateConfig:
     gate_mode      "g0" (or 0): NoiseFrameDetector's mask decides which subframes are learned (today).
                    "ncrest" (or 1): the noise-referenced crest gate below decides; NoiseFrameDetector still runs
                    for fft_rain_frame telemetry but no longer vetoes learning.
-    crest_c        ncrest threshold. Per 256-sample window of the band-pass output (2 subframes, hop 128, the window
+    crest_c        ncrest threshold. Per 256-sample window of the crest signal (crest_signal: the high-pass output in
+                   firmware and the first setting, crest_c 3.7; the band-pass output by default) (2 subframes, hop 128, the window
                    that straddles the previous frame included), with N = sqrt(N_sub / subframe_len) from the
                    PREVIOUS frame's estimate:
                        ncrest^2 = max|x|^2 / (mean x^2 - 2 N mean x + N^2),  flagged if > crest_c^2.
@@ -407,7 +408,7 @@ class NoiseGateConfig:
     crest_signal   signal the crest terms (per-subframe peak, sum, sum of squares, combined over the window) come from:
                    "hpf" = the 350 Hz high-pass output, the signal CM7's TD crest uses: firmware's ncrest mode (decided
                    2026-12-17; not an OTA field). "bpf" = the 400-700 Hz band-pass output: Python only (history, raa
-                   parity), not in firmware; default until CM4_FIRST_SETTING moves. The ncrest test, the warm-up crest
+                   parity, CM4_FIRST_SETTING_BPF), not in firmware; the field default. The ncrest test, the warm-up crest
                    and the stale guard's crest use it; the stale-floor energy test, adaptive-hold distance, minimum
                    tracking, cap and buffer stay on the band-pass subframe energies.
     crest_noise_ref
@@ -534,8 +535,31 @@ CM4_LEGACY = MappingProxyType({
     "gate.crest_k": 1.0,
     "gate.ratio_alpha": 1.0 / 30.0,
 })
-# First setting (TRIAL_B, measurement proposal rev 9): the compiled default of the new firmware. Opt-in here.
+# First setting (approved 2026-12-17): the compiled default of the new firmware and the OTA rev 20 Set B default.
+# Crest on the 350 Hz HPF output with the uncorrected band N, crest_c 3.7, stale guard off. Opt-in here.
 CM4_FIRST_SETTING = MappingProxyType({
+    "q": 0.45,
+    "beta": 1.0,
+    "gate.gate_mode": "ncrest",
+    "gate.crest_c": 3.7,
+    "gate.k_post": 3,
+    "gate.warmup_crest": 3.4,
+    "gate.stale_k": 0.0,
+    "gate.droop_corr": True,
+    "gate.hold_db_per_sub": 0.0,
+    "gate.k_max": 0,
+    "gate.mt_db": 0.0,
+    "gate.mt_win": 8,
+    "gate.mt_rank": 1,
+    "gate.cap_mult": 0.0,
+    "gate.crest_signal": "hpf",
+    "gate.crest_noise_ref": "band",
+    "gate.crest_k": 1.0,
+    "gate.ratio_alpha": 1.0 / 30.0,
+})
+# Historical regression fixture: the first setting before 2026-12-17 (TRIAL_B, proposal rev 9): crest on the BPF
+# output at 2.4, stale guard 4. Not in firmware (the BPF crest is Python only). Label "first_setting_bpf".
+CM4_FIRST_SETTING_BPF = MappingProxyType({
     "q": 0.45,
     "beta": 1.0,
     "gate.gate_mode": "ncrest",
@@ -600,7 +624,7 @@ def _non_set_b_at_defaults(cfg: "BandNoiseEstimatorConfig") -> bool:
 
 
 def cm4_setting_name(cfg: "BandNoiseEstimatorConfig") -> str:
-    """'legacy' or 'first_setting' when the config's Set B values equal that preset and every other setting is at
+    """'legacy', 'first_setting' or 'first_setting_bpf' (historical) when the config's Set B values equal that preset and every other setting is at
     its default, else 'custom'.
 
     Set B values are compared as they take effect (gate_mode 0/1 = 'g0'/'ncrest'; fields of options that are off are
@@ -632,7 +656,8 @@ def cm4_setting_name(cfg: "BandNoiseEstimatorConfig") -> str:
         return d
 
     have = norm(cm4_set_b(cfg))
-    for name, preset in (("legacy", CM4_LEGACY), ("first_setting", CM4_FIRST_SETTING)):
+    for name, preset in (("legacy", CM4_LEGACY), ("first_setting", CM4_FIRST_SETTING),
+                         ("first_setting_bpf", CM4_FIRST_SETTING_BPF)):
         if have == norm(preset):
             return name
     return "custom"
