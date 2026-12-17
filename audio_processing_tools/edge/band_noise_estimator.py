@@ -404,6 +404,18 @@ class NoiseGateConfig:
     droop_corr     divide each output-band FFT magnitude (legacy bins, 20..33 at firmware settings) by |H_hpf(f)|
                    before the band sum, so M_band_fft and M_clean_fft include it. Applies in either gate mode;
                    detector, buffer and gain are unchanged.
+    crest_signal   signal the crest terms (per-subframe peak, sum, sum of squares, combined over the window) come from:
+                   "bpf" = the 400-700 Hz band-pass output (OTA rev 20 / first setting); "hpf" = the 350 Hz high-pass
+                   output, the signal CM7's TD crest uses. The ncrest test, the warm-up crest and the stale guard's crest
+                   use it; the stale-floor energy test, adaptive-hold distance, minimum tracking, cap and buffer stay on
+                   the band-pass subframe energies. Not an OTA rev 20 field.
+    crest_noise_ref
+                   noise energy N^2 in the crest formula (N = sqrt(N_sub x factor / subframe_len)): "band" = N_sub as
+                   is (today); "none" = no noise term (plain crest at crest_c); "fixed" = N_sub x crest_k; "ratio" =
+                   N_sub x r, r = EMA_h / EMA_b of the learned subframes' high-pass / band-pass energies (weight
+                   ratio_alpha; the first learned subframe seeds both; updated after each frame's mask, used from the
+                   next frame; r = 1 while EMA_b = 0; cleared by a full reset). "fixed" and "ratio" need crest_signal
+                   "hpf". Not an OTA rev 20 field.
     cap_mult       pre-event cap (0 = off; firmware 2, 4, ..., 14): N_eff = min(N_raw, cap_mult x N_pre), where N_pre
                    is the estimate at the end of the event-entry check (BandNoiseEstimator.latch_pre_event(), or
                    automatically after BandNoiseEstimatorConfig.cap_entry_frames frames). N_eff feeds the gain and is
@@ -434,6 +446,10 @@ class NoiseGateConfig:
     mt_win: int = 8
     mt_rank: int = 1
     cap_mult: float = 0.0
+    crest_signal: str = "bpf"
+    crest_noise_ref: str = "band"
+    crest_k: float = 1.0
+    ratio_alpha: float = 1.0 / 30.0
 
     @property
     def mode(self) -> str:
@@ -461,6 +477,14 @@ class NoiseGateConfig:
             raise ValueError(f"mt_rank must be 1..3, got {self.mt_rank}")
         if self.mt_db < 0:
             raise ValueError("mt_db must be >= 0")
+        if self.crest_signal not in ("bpf", "hpf"):
+            raise ValueError(f"crest_signal must be 'bpf' or 'hpf', got {self.crest_signal!r}")
+        if self.crest_noise_ref not in ("none", "band", "fixed", "ratio"):
+            raise ValueError(f"crest_noise_ref must be 'none', 'band', 'fixed' or 'ratio', got {self.crest_noise_ref!r}")
+        if self.crest_noise_ref in ("fixed", "ratio") and self.crest_signal != "hpf":
+            raise ValueError("crest_noise_ref 'fixed' / 'ratio' scale N to the high-pass band: needs crest_signal 'hpf'")
+        if not float(self.crest_k) > 0.0 or not 0.0 < float(self.ratio_alpha) <= 1.0:
+            raise ValueError("crest_k must be > 0 and ratio_alpha in (0, 1]")
         cm = self.cap_mult
         if isinstance(cm, bool) or not isinstance(cm, (int, float, np.integer, np.floating)) or not (
             float(cm) == 0.0 or (float(cm) in CAP_MULT_VALUES)
@@ -478,6 +502,8 @@ class NoiseGateConfig:
                 raise ValueError("gate_mode 'g0': crest_c, k_post and stale_k must be off (None / 0)")
             if self.hold_db_per_sub > 0 or self.mt_db > 0 or float(self.cap_mult) or int(self.k_max):
                 raise ValueError("adaptive hold, minimum tracking and the pre-event cap need gate_mode 'ncrest'")
+            if self.crest_signal != "bpf" or self.crest_noise_ref != "band":
+                raise ValueError("gate_mode 'g0': crest_signal must be 'bpf' and crest_noise_ref 'band'")
             if int(self.mt_win) != 8 or int(self.mt_rank) != 1 or float(self.warmup_crest) != 3.4:
                 raise ValueError("gate_mode 'g0': warmup_crest must be 3.4, mt_win 8 and mt_rank 1 (firmware defaults)")
 
@@ -502,6 +528,10 @@ CM4_LEGACY = MappingProxyType({
     "gate.mt_win": 8,
     "gate.mt_rank": 1,
     "gate.cap_mult": 0.0,
+    "gate.crest_signal": "bpf",
+    "gate.crest_noise_ref": "band",
+    "gate.crest_k": 1.0,
+    "gate.ratio_alpha": 1.0 / 30.0,
 })
 # First setting (TRIAL_B, measurement proposal rev 9): the compiled default of the new firmware. Opt-in here.
 CM4_FIRST_SETTING = MappingProxyType({
@@ -519,6 +549,10 @@ CM4_FIRST_SETTING = MappingProxyType({
     "gate.mt_win": 8,
     "gate.mt_rank": 1,
     "gate.cap_mult": 0.0,
+    "gate.crest_signal": "bpf",
+    "gate.crest_noise_ref": "band",
+    "gate.crest_k": 1.0,
+    "gate.ratio_alpha": 1.0 / 30.0,
 })
 
 
@@ -584,11 +618,16 @@ def cm4_setting_name(cfg: "BandNoiseEstimatorConfig") -> str:
         d["gate.droop_corr"] = bool(d["gate.droop_corr"])
         if d["gate.gate_mode"] == "g0":                     # the ncrest gate's fields have no effect
             for k in ("crest_c", "warmup_crest", "stale_k", "k_post", "hold_db_per_sub", "k_max", "mt_db",
-                      "mt_win", "mt_rank"):
+                      "mt_win", "mt_rank", "crest_signal", "crest_noise_ref", "crest_k", "ratio_alpha"):
                 d.pop(f"gate.{k}")
-        elif not d["gate.mt_db"]:                           # minimum tracking off
+            return d
+        if not d["gate.mt_db"]:                             # minimum tracking off
             d.pop("gate.mt_win")
             d.pop("gate.mt_rank")
+        if d["gate.crest_noise_ref"] != "fixed":
+            d.pop("gate.crest_k")
+        if d["gate.crest_noise_ref"] != "ratio":
+            d.pop("gate.ratio_alpha")
         return d
 
     have = norm(cm4_set_b(cfg))
@@ -615,7 +654,8 @@ class NcrestLearningGate:
 
     def reset(self) -> None:
         dt = self.dtype
-        self.prev: Optional[Tuple[Any, Any, Any]] = None        # previous frame's last subframe: (peak, energy, sum)
+        # previous frame's last subframe: (crest peak, band-pass energy, crest-signal energy, crest-signal sum)
+        self.prev: Optional[Tuple[Any, Any, Any, Any]] = None
         self.carry = 0                                           # subframes still to mark in the next frame
         self.ehist = np.zeros(0, dtype=dt)                       # recent subframe energies (stale guard)
         self.mthist = np.zeros(0, dtype=dt)                      # recent subframe energies (minimum tracking)
@@ -624,19 +664,47 @@ class NcrestLearningGate:
         self.veto_crest = np.zeros(self.S, dtype=bool)
         self.veto_hold = np.zeros(self.S, dtype=bool)
         self.veto_mt = np.zeros(self.S, dtype=bool)
+        self.r_h = dt(0.0)                                       # crest_noise_ref "ratio": EMA of learned subEhpf
+        self.r_b = dt(0.0)                                       #   and of learned subE
+        self.r_seeded = False                                    # the first learned subframe seeds both EMAs
 
-    def mask(self, x_bp: np.ndarray, n_sub: float) -> np.ndarray:
-        """True = keep this subframe out of noise learning. n_sub = the previous frame's N_sub (0 in warm-up)."""
+    def noise_factor(self) -> float:
+        """Scale from the band noise energy N_sub to the crest signal's noise energy (crest_noise_ref)."""
+        ref = self.g.crest_noise_ref
+        if ref == "none":
+            return 0.0
+        if ref == "fixed":
+            return float(self.g.crest_k)
+        if ref == "ratio":
+            return float(self.r_h / self.r_b) if self.r_b > 0 else 1.0
+        return 1.0
+
+    def mask(self, x_bp: np.ndarray, n_sub: float, x_hpf: Optional[np.ndarray] = None,
+             subEhpf: Optional[np.ndarray] = None) -> np.ndarray:
+        """True = keep this subframe out of noise learning. n_sub = the previous frame's N_sub (0 in warm-up).
+
+        x_bp: band-pass output (energy tests). x_hpf: high-pass output, the crest signal when crest_signal is "hpf".
+        subEhpf: high-pass subframe energies, for crest_noise_ref "ratio".
+        """
         g, S, dt = self.g, self.S, self.dtype
         sub = x_bp.size // S
         blk = np.asarray(x_bp).astype(dt).reshape(S, sub)
-        pk, e, sm = np.abs(blk).max(axis=1), (blk * blk).sum(axis=1, dtype=dt), blk.sum(axis=1, dtype=dt)
+        e = (blk * blk).sum(axis=1, dtype=dt)
+        if g.crest_signal == "hpf":
+            if x_hpf is None:
+                raise ValueError("crest_signal 'hpf' needs the high-pass output")
+            cblk = np.asarray(x_hpf).astype(dt).reshape(S, sub)
+            ec = (cblk * cblk).sum(axis=1, dtype=dt)
+        else:
+            cblk, ec = blk, e
+        pk, sm = np.abs(cblk).max(axis=1), cblk.sum(axis=1, dtype=dt)
         if self.prev is not None:                                # window straddling the previous frame
-            pk, e, sm = (np.concatenate([np.asarray([self.prev[i]], dtype=dt), a]) for i, a in enumerate((pk, e, sm)))
+            pk, e, ec, sm = (np.concatenate([np.asarray([self.prev[i]], dtype=dt), a])
+                             for i, a in enumerate((pk, e, ec, sm)))
         off = pk.size - S
         pk2 = np.maximum(pk[:-1], pk[1:]) ** 2
         win = dt(2 * sub)
-        pw, mx = (e[:-1] + e[1:]) / win, (sm[:-1] + sm[1:]) / win
+        pw, mx = (ec[:-1] + ec[1:]) / win, (sm[:-1] + sm[1:]) / win     # crest-signal window power and mean
         eps = dt(self.EPS)
         plain_hit = pk2 > dt(g.warmup_crest) ** 2 * (pw + eps)
         e_cur = e[off:]
@@ -648,7 +716,7 @@ class NcrestLearningGate:
         if self.warm:
             hit = plain_hit
         else:
-            nn = np.sqrt(n / dt(sub))
+            nn = np.sqrt(n * dt(self.noise_factor()) / dt(sub))    # crest-signal noise amplitude
             den = np.maximum(pw - dt(2.0) * nn * mx + nn * nn, dt(0.0))
             hit = pk2 > dt(g.crest_c) ** 2 * (den + eps)
             if g.stale_k > 0 and hist.size >= STALE_WIN and hist[-STALE_WIN:].min() > dt(g.stale_k) * n:
@@ -680,9 +748,21 @@ class NcrestLearningGate:
             mins = np.array([_ref(h[max(0, h.size - S + i - w + 1): h.size - S + i + 1]) for i in range(S)], dtype=dt)
             mtv = e_cur > dt(10.0 ** (g.mt_db / 10.0)) * mins
             self.mthist = h[-(w - 1):] if w > 1 else np.zeros(0, dtype=dt)
+        if g.crest_noise_ref == "ratio":                         # learned subframes update r (used from next frame)
+            if subEhpf is None:
+                raise ValueError("crest_noise_ref 'ratio' needs the high-pass subframe energies")
+            a = dt(g.ratio_alpha)
+            eh_all = np.asarray(subEhpf).astype(dt)
+            for i in np.flatnonzero(~(m[:S] | mtv)):
+                eh, eb = eh_all[i], e_cur[i]
+                if not self.r_seeded:                            # only the first learned subframe seeds
+                    self.r_h, self.r_b, self.r_seeded = eh, eb, True
+                else:
+                    self.r_h = (dt(1) - a) * self.r_h + a * eh
+                    self.r_b = (dt(1) - a) * self.r_b + a * eb
         over = np.flatnonzero(m[S:])
         self.carry = int(over[-1] + 1) if over.size else 0
-        self.prev = (pk[-1], e[-1], sm[-1])
+        self.prev = (pk[-1], e[-1], ec[-1], sm[-1])
         self.veto_crest = own[:S].copy()
         self.veto_hold = post[:S] & ~own[:S]
         self.veto_mt = mtv & ~m[:S]
@@ -960,6 +1040,8 @@ class BandNoiseEstimatorConfig:
         if isinstance(self.cap_entry_frames, bool) or not isinstance(self.cap_entry_frames, (int, np.integer)) \
                 or self.cap_entry_frames < 0:
             raise ValueError(f"cap_entry_frames must be an integer >= 0, got {self.cap_entry_frames!r}")
+        if self.gate.crest_signal == "hpf" and self.hp_cutoff_hz <= 0:
+            raise ValueError("crest_signal 'hpf' needs the high-pass filter (hp_cutoff_hz > 0)")
         if self.gate.mode == "ncrest" and (
             self.force_learn_all or self.learn_during_rain or self.noise_replenish_from_all_subframes
         ):
@@ -1357,7 +1439,7 @@ class BandNoiseEstimator:
         # ncrest mode: the gate decides which subframes are learned; the detector above still gives fft_rain_frame.
         n_sub_prev = float(self.gate_n_sub_prev)
         if self.ncrest_gate is not None:
-            rain_submask = self.ncrest_gate.mask(x_bp, n_sub_prev)
+            rain_submask = self.ncrest_gate.mask(x_bp, n_sub_prev, x_hpf=x, subEhpf=subEhpf)
 
         # HPF droop correction of the output-band FFT magnitudes (applied to M_band_fft / M_clean_fft below).
         droop_ratio = 1.0

@@ -639,3 +639,118 @@ def test_label_is_custom_when_the_estimator_class_is_replaced(monkeypatch):
 def test_label_compares_sequence_settings_by_value(extra, name):
     res, _ = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **extra})
     assert res["cm4_setting"] == name
+
+
+# ---------------------------------------------------------------- crest signal and noise reference (raa handoff 2026-12-17)
+
+@pytest.mark.parametrize("kw", [
+    dict(crest_signal="bp"),
+    dict(crest_noise_ref="hpf"),
+    dict(crest_noise_ref="fixed", crest_k=3.0),             # fixed / ratio need the high-pass crest signal
+    dict(crest_noise_ref="ratio"),
+    dict(crest_signal="hpf", crest_noise_ref="fixed", crest_k=0.0),
+    dict(crest_signal="hpf", crest_noise_ref="ratio", ratio_alpha=0.0),
+    dict(crest_signal="hpf", crest_noise_ref="ratio", ratio_alpha=1.5),
+])
+def test_crest_options_reject(kw):
+    with pytest.raises(ValueError):
+        NoiseGateConfig(**{**FIRST_GATE, **kw}).validate()
+
+
+def test_g0_needs_default_crest_options():
+    legacy = {k.split(".", 1)[1]: v for k, v in CM4_LEGACY.items() if "gate." in k}
+    with pytest.raises(ValueError, match="crest_signal"):
+        NoiseGateConfig(**{**legacy, "crest_signal": "hpf"}).validate()
+
+
+def test_hpf_crest_signal_uses_the_high_pass_output():
+    """The crest terms come from x_hpf: a spike only in the high-pass signal is flagged with 'hpf', not with 'bpf'."""
+    x_bp, n_sub = _sine(0.01)
+    x_hpf = x_bp.copy()
+    x_hpf[200] = 0.5
+    assert not _gate(k_post=0).mask(x_bp, n_sub, x_hpf=x_hpf).any()
+    m = _gate(k_post=0, crest_signal="hpf").mask(x_bp, n_sub, x_hpf=x_hpf)
+    np.testing.assert_array_equal(m, [True, True, True, False])
+    with pytest.raises(ValueError, match="high-pass output"):
+        _gate(crest_signal="hpf").mask(x_bp, n_sub)
+
+
+def test_noise_ref_none_ignores_the_floor():
+    """'none': the plain crest at crest_c, whatever N_sub is; 'band' depends on it."""
+    x = _noise(N, 3)
+    for n_sub in (1e-6, 1e-2, 1.0):
+        a = _gate(crest_signal="hpf", crest_noise_ref="none", stale_k=0.0).mask(x, n_sub, x_hpf=x)
+        b = _gate(crest_signal="hpf", crest_noise_ref="none", stale_k=0.0).mask(x, 1e-6, x_hpf=x)
+        np.testing.assert_array_equal(a, b)
+    assert _gate(crest_signal="hpf", crest_noise_ref="none").noise_factor() == 0.0
+
+
+def test_noise_ref_fixed_scales_the_floor():
+    x = _noise(4 * N, 4)
+    for frame in range(4):
+        xf = x[frame * N:(frame + 1) * N]
+        a = _gate(crest_signal="hpf", crest_noise_ref="fixed", crest_k=4.0, stale_k=0.0).mask(xf, 1e-3, x_hpf=xf)
+        b = _gate(crest_signal="hpf", stale_k=0.0).mask(xf, 4e-3, x_hpf=xf)
+        np.testing.assert_array_equal(a, b)
+
+
+def test_noise_ref_ratio_tracks_learned_subframes():
+    """r = EMA(subEhpf) / EMA(subE) over learned subframes; seeded by the first one; 1 before; cleared by reset."""
+    g = _gate(crest_signal="hpf", crest_noise_ref="ratio", ratio_alpha=0.5, stale_k=0.0, k_post=0)
+    assert g.noise_factor() == 1.0
+    x, n_sub = _sine(0.01)                                     # steady tone: nothing flagged, all 4 learned
+    subE = (x.reshape(S, SUB) ** 2).sum(axis=1)
+    m = g.mask(x, n_sub, x_hpf=x, subEhpf=3.0 * subE)
+    assert not m.any()
+    rh, rb = 3.0 * subE[0], subE[0]
+    for i in range(1, S):
+        rh, rb = 0.5 * rh + 0.5 * 3.0 * subE[i], 0.5 * rb + 0.5 * subE[i]
+    assert g.r_h == pytest.approx(rh) and g.r_b == pytest.approx(rb)
+    assert g.noise_factor() == pytest.approx(3.0)
+    with pytest.raises(ValueError, match="high-pass subframe energies"):
+        g.mask(x, n_sub, x_hpf=x)
+    g.reset()
+    assert g.noise_factor() == 1.0 and not g.r_seeded
+
+
+def test_noise_ref_ratio_seeds_once_even_on_silence():
+    """Only the first learned subframe seeds the EMAs (handoff); a silent seed keeps r = 1, later energy is averaged."""
+    g = _gate(crest_signal="hpf", crest_noise_ref="ratio", ratio_alpha=0.5, stale_k=0.0, k_post=0)
+    z = np.zeros(N)
+    g.mask(z, 0.0, x_hpf=z, subEhpf=np.zeros(S))
+    assert g.r_seeded and g.noise_factor() == 1.0
+    x, n_sub = _sine(0.01)
+    subE = (x.reshape(S, SUB) ** 2).sum(axis=1)
+    g.mask(x, n_sub, x_hpf=x, subEhpf=3.0 * subE)
+    rh = rb = 0.0
+    for i in range(S):
+        rh, rb = 0.5 * rh + 0.5 * 3.0 * subE[i], 0.5 * rb + 0.5 * subE[i]
+    assert g.r_h == pytest.approx(rh) and g.r_b == pytest.approx(rb)
+
+
+def test_hpf_crest_needs_the_high_pass_filter():
+    with pytest.raises(ValueError, match="hp_cutoff_hz"):
+        BandNoiseEstimatorConfig(hp_cutoff_hz=0.0, gate=NoiseGateConfig(**{**FIRST_GATE, "crest_signal": "hpf"})).validate()
+
+
+def test_hpf_crest_in_the_estimator():
+    x = _clip(0)
+    _, bpf = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING})
+    res, hpf = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING, "gate.crest_signal": "hpf",
+                                                     "gate.crest_c": 3.7})
+    assert not np.array_equal(bpf["rain_submask"], hpf["rain_submask"])
+    assert res["cm4_setting"] == "custom"
+    for ref in ("none", "fixed", "ratio"):                    # every reference runs through the processor
+        BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING, "gate.crest_signal": "hpf",
+                                              "gate.crest_noise_ref": ref})
+
+
+@pytest.mark.parametrize("extra,name", [
+    ({"gate.crest_k": 5.0}, "first_setting"),                  # no effect unless crest_noise_ref is 'fixed'
+    ({"gate.ratio_alpha": 0.5}, "first_setting"),              # no effect unless 'ratio'
+    ({"gate.crest_signal": "hpf"}, "custom"),
+    ({"gate.crest_signal": "hpf", "gate.crest_noise_ref": "none"}, "custom"),
+])
+def test_label_with_crest_options(extra, name):
+    res, _ = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **CM4_FIRST_SETTING, **extra})
+    assert res["cm4_setting"] == name

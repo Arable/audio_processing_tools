@@ -137,6 +137,31 @@ No findings in this change (findings only in the untracked `backend/` folder).
 
 No findings in this change (findings only in the untracked `backend/` folder).
 
+### Change 2026-12-17: crest signal and noise reference (raa handoff `HANDOFF_2026-12-17_hpf_crest_signal.md`)
+
+`gate.crest_signal` ("bpf" / "hpf") and `gate.crest_noise_ref` ("band" / "none" / "fixed" / "ratio", `crest_k`,
+`ratio_alpha`), ported from raa `cm4_gated_noise.py` @ `fd39658`; defaults keep rev 20 behaviour. The handoff's
+`defer_last` clause is not ported (raa-only option). Parity: all 38 schemes of raa's `hpf_crest`, `hpf_ratio`,
+`hpf_ratio_hi`, `hpf_plain` sets on 45 field clips: float64 exact; float32 37 within the handoff's bar, `hpfR2.6` with
+2 of 39,240 subframe decisions flipped at the threshold (float32 ratio, -0.17 % on one clip).
+
+### Round 15 (2026-12-17, Codex `codex review --uncommitted`, crest options)
+
+- [P2] `crest_signal` "hpf" with the HPF off (`hp_cutoff_hz` 0) silently took the crest on raw audio. **Fixed:**
+  rejected in `validate()`; test.
+- [P2] The ratio EMAs re-seeded while `EMA_b` was 0, so after digital silence the first non-silent subframe had full
+  weight. **Fixed:** explicit `r_seeded` flag, as the handoff's text ("on the first one"); test. The raa reference
+  re-seeds; the two differ only when the first learned subframes are exact zeros. The 20 ratio schemes still equal
+  the reference exactly in float64.
+
+### Round 16 (2026-12-17, `/code-review high` on the crest change, separate agent)
+
+No important findings.
+
+### Round 17 (2026-12-17, Codex `codex review --uncommitted`, after round 15)
+
+No findings in this change (findings only in the untracked `backend/` folder).
+
 ### Parity checks run alongside (not in the test suite)
 
 45 field clips (30 ds36 rain, 15 ds36 gust; rain_anomaly_analysis `p1/splits.csv`), firmware params (float32,
