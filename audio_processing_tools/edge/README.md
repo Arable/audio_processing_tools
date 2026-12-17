@@ -46,8 +46,9 @@ What the algorithms do, and their status, is in the top-level docs:
 
 Firmware is float32 throughout. `SpectralNoiseProcessor` defaults to `process_dtype="float32"`;
 `BandNoiseEstimatorConfig.dtype` defaults to float64. Compute and store in float32 when checking
-parity; treat float64 as a declared exception. The CM4 learning gate and droop factor
-(`NoiseGateConfig`) compute in float64 whatever `dtype` is, as the rain_anomaly_analysis reference does. The remaining NCL C-vs-Python mismatch (2 of 2000 clip
+parity; treat float64 as a declared exception. The CM4 learning gate, the droop table and factor, the pre-event cap
+and the Set M binning (`cm4_dsd.py`) follow `dtype`: float32 is the firmware arithmetic, float64 reproduces the
+rain_anomaly_analysis reference exactly. The remaining NCL C-vs-Python mismatch (2 of 2000 clip
 decisions) is attributed to float32 (C) vs float64 (Python) per-mode band baselines.
 
 ## 3. State and memory
@@ -57,7 +58,7 @@ decisions) is attributed to float32 (C) vs float64 (Python) per-mode band baseli
 | `CausalNoiseTracker` | three arrays of K (operating-band bins): `_tracker`, `_tracker_scale`, `_prev_N` |
 | `RainFrameClassifierState` | two previous spectrum columns (flux is `t` vs `t−2`), one low-quantile tracker per mode + one combined, an `n_fft`-sample rolling audio buffer (raw + filtered), and for `process_audio_frame` one `CausalNoiseTracker`: about 5.4 KB in total, independent of clip length (batch path: ~3.6 MB spectrogram) |
 | Firmware NCL band state (`noise_cl_band_state_t`) | per mode band: `bin_lo/bin_hi`, `tracker`, `scale`, `prev_N`; plus `eta`, `band_eta` |
-| `BandNoiseEstimator` / `band_noise_dsd.c` | HPF + BPF filter states, ring buffer of `W = 30` subframe energies with ages (TTL), previous-frame FFT band powers and dB levels, hold counter, effective q; with the ncrest gate also the previous frame's `N_sub`, the last subframe's (peak, energy, sum), the last 8 subframe energies, the carried hold, and with minimum tracking up to 7 more energies |
+| `BandNoiseEstimator` / `band_noise_dsd.c` | HPF + BPF filter states, ring buffer of `W = 30` subframe energies with ages (TTL), previous-frame FFT band powers and dB levels, hold counter, effective q; with the ncrest gate also the previous frame's `N_sub`, the last subframe's (peak, energy, sum), the last 8 subframe energies, the carried hold, and with minimum tracking up to 7 more energies; with the pre-event cap `N_pre` (event-scoped). Set M binning (`Cm4DsdAccumulator`): R, both 32-bin histograms and weighted sums, the report counters |
 
 ## 4. Python ↔ C names
 

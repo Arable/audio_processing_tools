@@ -88,6 +88,55 @@ held 1 in warm-up. The earlier parity run had passed `k_post=1` to the reference
 `ADAPTIVE_WARMUP_HOLD = 2`; 2 tests. On 45 clips `ADAPTIVE_B` and `MINTRACK_B` now equal the reference as
 evaluated (`k_post` 2, `k_min` 1) exactly. First setting unaffected (adaptive hold off).
 
+### Decision 2026-12-17: every proposal option in the Python reference
+
+The user: SIOT ports the C code from this Python reference, and OTA tuning can only switch on what the firmware has,
+so every option in the CM4 proposal and OTA rev 20 must be here, even if off at first. Added (all off by default):
+pre-event cap (`gate.cap_mult`, `cap_entry_frames`, `latch_pre_event()`), float32 gate / droop / cap / binning,
+ncrest as the only learning veto, Set M raw and NC histograms with `t_nc`, R and the `dsd_raw` switch (`cm4_dsd.py`,
+`setm.*`), and the debug_info NC-block counters. R's rate and seeding are provisional (rev 20 leaves them to
+simulation).
+
+### Round 9 (2026-12-17, Codex `codex review --uncommitted`, proposal completion)
+
+- [P2] Clips shorter than one frame returned results without the `dsd__*` keys and the new counters. **Fixed:**
+  same keys as a run with frames; test.
+- [P2] With `force_learn_all` / `learn_during_rain`, `veto_g0_subframe_count` counted detector flags although those
+  subframes were learned. **Fixed:** counts the subframes kept out of learning; test (fails on the old rule).
+- [P3] `no_learn_run_max` ignored replenishment. **Fixed:** same condition as `frames_since_noise_update`; test
+  (fails on the old rule).
+
+### Round 10 (2026-12-17, `/code-review high` on the uncommitted change, separate agent)
+
+- [important] G0 accepted the cap, `k_post`, `stale_k` and a non-default `warmup_crest`, which firmware Set B cannot
+  carry in mode 0 (proposal "Validation", encoder rev 20). **Fixed:** mode-0 rules as the encoder's (droop allowed);
+  the cap is ncrest-only; cap tests moved to the ncrest gate; 6 rejection cases.
+- [important] The raa reference wrapper swaps `band_noise_processor.BandNoiseEstimator`, so its gated runs were
+  labelled from the plain config (`legacy`). **Fixed:** `cm4_setting = "custom"` when the estimator class was
+  replaced; test.
+
+### Round 11 (2026-12-17, Codex `codex review --uncommitted`, after rounds 9 and 10)
+
+- [P1] The raw histogram's input was the HPF path's band sum with the droop removed; firmware bins the unfiltered
+  frame. **Fixed:** `drop_energy_level` = Σ|FFT| of the input frame on the legacy bins (as the legacy emulator); test.
+  On a field clip it is a median 1.31x the HPF-path sum.
+- [P2] Set M values off the OTA grids passed validation. **Fixed:** 0.005 / 0.1 grid checks; 4 cases.
+- Its other findings are in the untracked `backend/` folder (separate PR).
+
+### Round 12 (2026-12-17, Codex `codex review --uncommitted`, after round 11)
+
+No findings in this change (findings only in the untracked `backend/` folder).
+
+### Round 13 (2026-12-17, `/code-review high` on the uncommitted change after round 12, separate agent)
+
+- [important] The label compared non-Set-B fields with plain `!=`: a numpy-array value (e.g. `det.rain_bands_hz`)
+  crashed `run()`, and a list equal to the default tuple (JSON / YAML configs) gave `"custom"`. **Fixed:** compare
+  by value (sequences element-wise, dataclasses by field); 4 cases.
+
+### Round 14 (2026-12-17, Codex `codex review --uncommitted`, after round 13)
+
+No findings in this change (findings only in the untracked `backend/` folder).
+
 ### Parity checks run alongside (not in the test suite)
 
 45 field clips (30 ds36 rain, 15 ds36 gust; rain_anomaly_analysis `p1/splits.csv`), firmware params (float32,
@@ -98,3 +147,7 @@ hop 512), all fields compared (`M_band_fft`, `M_clean_fft`, `N_sub`, `N_E`, `rai
   adaptive hold, minimum tracking, W 4 / rank 3 with guard off, beta 0.9, `fw_zero_filter_state`);
 - the reference run on this branch vs the reference on `origin/main` (7 configurations);
 - `ADAPTIVE_B` and `MINTRACK_B` (encoder) vs the reference as evaluated (`k_post` 2, `k_min` 1).
+- After the proposal completion (same 45 clips): in float64 the branch equals the reference exactly in 9
+  configurations, including cap x4 and cap x2 with adaptive hold (the cap changed the estimate on 24 and 33 clips).
+  In float32 masks, estimates and gains equal the reference; droop-corrected magnitudes differ by at most 4.5e-7
+  (float32 droop factor). Legacy (preset and default) still equals `origin/main` in float32 and float64.

@@ -1,4 +1,5 @@
-"""CM4 noise-learning gate (NoiseGateConfig / NcrestLearningGate), HPF droop correction and fw_zero_filter_state.
+"""CM4 noise-learning gate (NoiseGateConfig / NcrestLearningGate), HPF droop correction, fw_zero_filter_state,
+pre-event cap and the debug_info NC-block counters.
 
 Defaults are today's behaviour (CM4_LEGACY, pluvira master); CM4_FIRST_SETTING (OTA Set B TRIAL_B, the new
 firmware's compiled default) turns the new logic on.
@@ -19,6 +20,7 @@ from audio_processing_tools.edge.band_noise_estimator import (
     BandNoiseEstimator,
     BandNoiseEstimatorConfig,
     NcrestLearningGate,
+    NoiseFrameDetectorConfig,
     NoiseGateConfig,
     cm4_setting_name,
 )
@@ -39,8 +41,8 @@ def _first_cfg(**kw) -> BandNoiseEstimatorConfig:
     return BandNoiseEstimatorConfig(q=CM4_FIRST_SETTING["q"], gate=NoiseGateConfig(**FIRST_GATE), **kw)
 
 
-def _gate(**kw) -> NcrestLearningGate:
-    return NcrestLearningGate(NoiseGateConfig(**{**FIRST_GATE, **kw}), subframes_per_frame=S)
+def _gate(dtype=np.float64, **kw) -> NcrestLearningGate:
+    return NcrestLearningGate(NoiseGateConfig(**{**FIRST_GATE, **kw}), subframes_per_frame=S, dtype=dtype)
 
 
 def _noise(n: int, seed: int = 0, scale: float = 0.01) -> np.ndarray:
@@ -86,7 +88,6 @@ def test_first_setting_preset_turns_new_logic_on():
 @pytest.mark.parametrize("params,name", [
     ({}, "legacy"),
     (dict(CM4_LEGACY), "legacy"),
-    ({"gate.crest_c": 2.4, "gate.k_post": 3}, "legacy"),           # ncrest-only fields have no effect under G0
     ({"q": 0.31}, "custom"),
     ({"gate.droop_corr": True}, "custom"),
     (dict(CM4_FIRST_SETTING), "first_setting"),
@@ -94,7 +95,12 @@ def test_first_setting_preset_turns_new_logic_on():
     ({**CM4_FIRST_SETTING, "gate.mt_win": 4}, "first_setting"),     # minimum tracking off: window has no effect
     ({**CM4_FIRST_SETTING, "gate.k_post": 2}, "custom"),
     ({**CM4_FIRST_SETTING, "beta": 0.9}, "custom"),
-    ({**CM4_FIRST_SETTING, "force_learn_all": True}, "custom"),    # settings outside Set B count too
+    ({"force_learn_all": True}, "custom"),                         # settings outside Set B count too
+    ({**CM4_FIRST_SETTING, "W": 20}, "custom"),
+    ({**CM4_FIRST_SETTING, "gate.cap_mult": 4}, "custom"),
+    ({**CM4_FIRST_SETTING, "cap_entry_frames": 10}, "custom"),
+    ({**CM4_FIRST_SETTING, "setm.e_min": 0.4}, "custom"),           # both presets keep Set M at today's values
+    ({"setm.dsd_raw_nc": True}, "custom"),
     ({**CM4_FIRST_SETTING, "det.M_db": 8.0}, "custom"),
     ({**CM4_FIRST_SETTING, "fw_zero_filter_state": True}, "custom"),
     ({"noise_buffer_ttl_frames": 100}, "custom"),
@@ -392,6 +398,18 @@ def test_fw_zero_filter_state_after_reset():
     dict(mt_win=4.9),
     dict(mt_rank=1.9),
     dict(hold_db_per_sub=5.0, k_post=1, k_max=3.5),
+    dict(cap_mult=3),                                     # firmware Set B: 0 or 2, 4, ..., 14
+    dict(cap_mult=16),
+    dict(cap_mult=-2),
+    dict(cap_mult=1.0),
+    dict(cap_mult=True),
+    # mode 0 (G0): ncrest-only fields off, as firmware Set B (proposal "Validation", OTA encoder rev 20)
+    dict(gate_mode="g0", crest_c=None, k_post=3, stale_k=0.0),
+    dict(gate_mode="g0", crest_c=2.4, k_post=0, stale_k=0.0),
+    dict(gate_mode="g0", crest_c=None, k_post=0, stale_k=4.0),
+    dict(gate_mode="g0", crest_c=None, k_post=0, stale_k=0.0, cap_mult=4),
+    dict(gate_mode="g0", crest_c=None, k_post=0, stale_k=0.0, warmup_crest=3.0),
+    dict(gate_mode="g0", crest_c=None, k_post=0, stale_k=0.0, mt_win=4),
 ])
 def test_gate_config_rejects(kw):
     with pytest.raises(ValueError):
@@ -400,7 +418,8 @@ def test_gate_config_rejects(kw):
 
 @pytest.mark.parametrize("mode,name", [(0, "g0"), (1, "ncrest"), ("g0", "g0"), ("ncrest", "ncrest")])
 def test_gate_mode_accepts_firmware_codes(mode, name):
-    g = NoiseGateConfig(**{**FIRST_GATE, "gate_mode": mode})
+    base = FIRST_GATE if name == "ncrest" else {k.split(".", 1)[1]: v for k, v in CM4_LEGACY.items() if "gate." in k}
+    g = NoiseGateConfig(**{**base, "gate_mode": mode})
     g.validate()
     assert g.mode == name
 
@@ -414,3 +433,209 @@ def test_ncrest_needs_tiling_subframes():
 def test_processor_rejects_unknown_gate_key():
     with pytest.raises(ValueError, match="unknown noise-gate parameter"):
         BandNoiseEstimatorProcessor().run(_clip(), {**FW, "gate.crest": 2.4})
+
+
+@pytest.mark.parametrize("kw", [dict(force_learn_all=True), dict(learn_during_rain=True),
+                                dict(noise_replenish_from_all_subframes=True)])
+def test_ncrest_mask_is_the_only_learning_veto(kw):
+    """CM4 proposal: in ncrest mode the mask is the only learning veto (no forced learning, no replenishment)."""
+    with pytest.raises(ValueError, match="only learning veto"):
+        _first_cfg(**kw).validate()
+    BandNoiseEstimatorConfig(**kw).validate()                           # G0 keeps today's options
+
+
+@pytest.mark.parametrize("cap", [0, 2, 4.0, 14])
+def test_cap_mult_accepts_firmware_values(cap):
+    NoiseGateConfig(**{**FIRST_GATE, "cap_mult": cap}).validate()
+
+
+# ---------------------------------------------------------------- veto causes, precision
+
+def test_veto_causes_partition_the_mask():
+    """crest = a flagged window's own subframes, hold = held only, mt = minimum tracking only; disjoint, OR = mask."""
+    spike = np.ones(N)
+    spike[200] = 20.0                                     # warm-up: windows (0,1) and (1,2) flagged, k_post 3
+    g = _gate(k_post=3, stale_k=0.0)
+    m = g.mask(spike, 0.0)
+    np.testing.assert_array_equal(g.veto_crest, [True, True, True, False])
+    np.testing.assert_array_equal(g.veto_hold, [False, False, False, True])
+    assert not g.veto_mt.any() and m.all()
+
+    x, n_sub = _sine(0.01)
+    x = x.copy()
+    x[3 * SUB:] *= 5.0                                    # louder steady tone in subframe 3: no crest, mt vetoes it
+    g = _gate(k_post=3, stale_k=0.0, mt_db=3.0)
+    m = g.mask(x, n_sub)
+    assert not g.veto_crest.any() and not g.veto_hold.any()
+    np.testing.assert_array_equal(g.veto_mt, [False, False, False, True])
+    np.testing.assert_array_equal(m, g.veto_mt)
+
+
+def test_gate_runs_in_the_estimator_dtype():
+    """float32 estimator: the gate's statistics and comparisons are float32 (firmware); float64 for the reference."""
+    for dt in (np.float32, np.float64):
+        est = BandNoiseEstimator(_first_cfg(dtype=dt))
+        est.process_frame(_clip(0)[:N])
+        assert est.ncrest_gate.dtype is dt and est.ncrest_gate.ehist.dtype == dt
+        assert est.droop_inv_h.dtype == dt
+
+
+def test_float32_and_float64_gate_agree_on_clip():
+    x = _clip(0)
+    _, a = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING})
+    _, b = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING, "dtype": "float64"})
+    np.testing.assert_array_equal(a["rain_submask"], b["rain_submask"])
+
+
+# ---------------------------------------------------------------- pre-event cap
+
+def _step_audio(n_quiet: int = 40, n_loud: int = 60) -> np.ndarray:
+    """Quiet noise, then noise 10x louder (100x energy): a noise rise inside an event."""
+    return np.concatenate([_noise(n_quiet * N, 1), _noise(n_loud * N, 2, scale=0.1)])
+
+
+def _cap_est(cap_mult=4, **kw) -> BandNoiseEstimator:
+    """First setting with the cap (ncrest only, as firmware). The loud noise is learned once the stale guard is on."""
+    return BandNoiseEstimator(BandNoiseEstimatorConfig(
+        q=CM4_FIRST_SETTING["q"], dtype=np.float64, gate=NoiseGateConfig(**{**FIRST_GATE, "cap_mult": cap_mult}),
+        **{"cap_entry_frames": 20, **kw}))
+
+
+def test_cap_limits_estimate_to_multiple_of_entry_estimate():
+    est, x = _cap_est(), _step_audio()
+    outs = [est.process_frame(x[i * N:(i + 1) * N]) for i in range(x.size // N)]
+    n_pre = outs[19].N_sub[0]                             # latched after the 20th frame (end of the entry check)
+    assert n_pre > 0 and est.cap_n_pre == pytest.approx(float(n_pre))
+    for o in outs[:20]:
+        assert not o.cap_active and o.N_sub[0] == o.N_sub_raw
+    for o in outs[20:]:
+        assert o.N_sub[0] == pytest.approx(min(o.N_sub_raw, 4.0 * n_pre))
+        assert o.cap_active == (o.N_sub_raw > 4.0 * n_pre)
+    assert outs[-1].cap_active and outs[-1].N_sub_raw > 4.0 * n_pre
+    assert est.gate_n_sub_prev == pytest.approx(4.0 * n_pre)   # N_eff is the next frame's floor
+    st = est.get_energy_stats()
+    assert st.n_pre == pytest.approx(float(n_pre))
+    assert st.cap_active_frame_count == sum(o.cap_active for o in outs) > 0
+    assert st.n_raw_over_trigger_frame_count == sum(o.N_sub_raw > 4.0 * n_pre for o in outs[20:])
+    assert st.n_raw_max == pytest.approx(max(o.N_sub_raw for o in outs))
+    est.reset_energy_stats()
+    assert est.get_energy_stats().n_pre == pytest.approx(float(n_pre))   # event-scoped, still reported
+    est.reset()
+    assert est.cap_n_pre is None and est.get_energy_stats().n_pre == 0.0
+
+
+def test_cap_off_for_event_when_entry_estimate_is_zero():
+    """N_pre = 0 at entry (no estimate yet): no cap for the whole event, even once an estimate exists."""
+    est, x = _cap_est(cap_entry_frames=1), _step_audio()
+    outs = [est.process_frame(x[i * N:(i + 1) * N]) for i in range(x.size // N)]
+    assert est.cap_n_pre == 0.0
+    assert not any(o.cap_active for o in outs) and all(o.N_sub[0] == o.N_sub_raw for o in outs)
+
+
+def test_cap_manual_latch_matches_automatic():
+    x = _step_audio()
+    auto, manual = _cap_est(), _cap_est(cap_entry_frames=0)
+    a, m = [], []
+    for i in range(x.size // N):
+        a.append(auto.process_frame(x[i * N:(i + 1) * N]).N_sub[0])
+        m.append(manual.process_frame(x[i * N:(i + 1) * N]).N_sub[0])
+        if i == 19:
+            manual.latch_pre_event()
+            manual.latch_pre_event()                       # once per event
+    np.testing.assert_array_equal(a, m)
+
+
+def test_cap_off_is_unchanged():
+    x = _step_audio()
+    on, off = _cap_est(cap_mult=0), BandNoiseEstimator(_first_cfg(dtype=np.float64))
+    for i in range(x.size // N):
+        a, b = on.process_frame(x[i * N:(i + 1) * N]), off.process_frame(x[i * N:(i + 1) * N])
+        assert a.N_sub[0] == b.N_sub[0] and not a.cap_active
+
+
+# ---------------------------------------------------------------- debug_info NC-block counters
+
+def _longest_run(flags: np.ndarray) -> int:
+    best = run = 0
+    for f in flags:
+        run = run + 1 if f else 0
+        best = max(best, run)
+    return best
+
+
+def test_nc_block_counters_first_setting():
+    _, st = BandNoiseEstimatorProcessor().run(_clip(0), {**FW, **CM4_FIRST_SETTING})
+    es, m = st["energy_stats"], st["rain_submask"]
+    vc, vh, vm = st["veto_crest"], st["veto_hold"], st["veto_mt"]
+    assert not (vc & vh).any() and not (vc & vm).any() and not (vh & vm).any()
+    np.testing.assert_array_equal(vc | vh | vm, m)
+    assert es["veto_crest_subframe_count"] == vc.sum() > 0
+    assert es["veto_hold_subframe_count"] == vh.sum() > 0
+    assert es["veto_mt_subframe_count"] == vm.sum() == 0      # minimum tracking off in the first setting
+    assert es["veto_g0_subframe_count"] == 0
+    assert es["stale_frame_count"] == st["stale"].sum()
+    assert es["warmup_frame_count"] == (st["n_sub_prev"] == 0).sum() >= 1
+    assert es["gain_floor_frame_count"] == (st["G_mag"] <= 0.1).sum()
+    assert es["no_learn_run_max"] == _longest_run(m.all(axis=1))
+    assert es["noise_buffer_underflow_frame_count"] == (~st["estimate_valid"]).sum()   # frames with no estimate
+
+
+def test_nc_block_counters_legacy():
+    _, st = BandNoiseEstimatorProcessor().run(_clip(0), FW)
+    es, m = st["energy_stats"], st["rain_submask"]
+    assert es["veto_g0_subframe_count"] == m.sum() > 0
+    assert es["veto_crest_subframe_count"] == es["veto_hold_subframe_count"] == es["stale_frame_count"] == 0
+    assert not st["veto_crest"].any()
+
+
+def test_result_keys_do_not_depend_on_clip_length():
+    short, _ = BandNoiseEstimatorProcessor().run(_clip()[:100], FW)
+    full, _ = BandNoiseEstimatorProcessor().run(_clip(), FW)
+    assert set(short) == set(full)
+
+
+def test_g0_veto_count_is_what_was_kept_out_of_learning():
+    """force_learn_all / learn_during_rain learn every subframe: nothing counts as vetoed."""
+    for kw in ({"force_learn_all": True}, {"learn_during_rain": True}):
+        _, st = BandNoiseEstimatorProcessor().run(_clip(0), {**FW, **kw})
+        assert st["rain_submask"].any() and st["energy_stats"]["veto_g0_subframe_count"] == 0
+
+
+def test_no_learn_run_counts_replenishment_as_an_update():
+    """A frame whose only update is a replenished sample is not a frame with nothing learned."""
+    est = BandNoiseEstimator(BandNoiseEstimatorConfig(noise_replenish_from_all_subframes=True,
+                                                      noise_replenish_only_when_buffer_not_full=False,
+                                                      det=NoiseFrameDetectorConfig(k_subframes=40)))
+    x = _clip(0)
+    outs = [est.process_frame(x[i * N:(i + 1) * N]) for i in range(60)]
+    st = est.get_energy_stats()
+    assert st.noise_replenish_count > 0
+    assert st.no_learn_run_max == max(o.frames_since_noise_update for o in outs)
+
+
+def test_g0_accepts_droop_and_legacy_values():
+    NoiseGateConfig(gate_mode=0, droop_corr=True).validate()
+    NoiseGateConfig(gate_mode="g0", crest_c=0).validate()          # firmware code 0 for crest_c in mode 0
+
+
+def test_label_is_custom_when_the_estimator_class_is_replaced(monkeypatch):
+    """The raa reference wrapper swaps band_noise_processor.BandNoiseEstimator; the config no longer says what ran."""
+    from audio_processing_tools.edge import band_noise_processor as bnp
+
+    class Other(BandNoiseEstimator):
+        pass
+
+    monkeypatch.setattr(bnp, "BandNoiseEstimator", Other)
+    res, st = BandNoiseEstimatorProcessor().run(_clip(), FW)
+    assert res["cm4_setting"] == st["cm4_setting"] == "custom"
+
+
+@pytest.mark.parametrize("extra,name", [
+    ({"band_hz": [400.0, 700.0]}, "legacy"),                                       # JSON / YAML list = default tuple
+    ({"det.rain_bands_hz": np.array(NoiseFrameDetectorConfig().rain_bands_hz)}, "legacy"),
+    ({"det.primary_hz": list(NoiseFrameDetectorConfig().primary_hz)}, "legacy"),
+    ({"band_hz": [410.0, 700.0]}, "custom"),
+])
+def test_label_compares_sequence_settings_by_value(extra, name):
+    res, _ = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **extra})
+    assert res["cm4_setting"] == name

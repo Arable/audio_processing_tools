@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field, fields
 from types import MappingProxyType
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import numpy as np
 import scipy.signal as spsig
+
+from .cm4_dsd import Cm4SetMConfig
 
 EPS = 1e-12
 
@@ -361,6 +364,10 @@ STALE_WIN = 8
 # Hold after a flagged window during warm-up when the adaptive hold is on (CM4 proposal: "a fixed 2 subframes,
 # whatever k_post is, as in the evaluated reference"). With the fixed hold, warm-up uses k_post.
 ADAPTIVE_WARMUP_HOLD = 2
+# Pre-event cap multipliers the firmware's Set B can carry (3-bit code x 2; 0 = off).
+CAP_MULT_VALUES = (2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0)
+# Telemetry: frames whose uncapped estimate exceeds this multiple of N_pre (CM4 proposal, debug_info triggers).
+N_RAW_TRIGGER_MULT = 4.0
 
 _GATE_MODES = {0: "g0", 1: "ncrest", "g0": "g0", "ncrest": "ncrest"}
 
@@ -397,12 +404,23 @@ class NoiseGateConfig:
     droop_corr     divide each output-band FFT magnitude (legacy bins, 20..33 at firmware settings) by |H_hpf(f)|
                    before the band sum, so M_band_fft and M_clean_fft include it. Applies in either gate mode;
                    detector, buffer and gain are unchanged.
+    cap_mult       pre-event cap (0 = off; firmware 2, 4, ..., 14): N_eff = min(N_raw, cap_mult x N_pre), where N_pre
+                   is the estimate at the end of the event-entry check (BandNoiseEstimator.latch_pre_event(), or
+                   automatically after BandNoiseEstimatorConfig.cap_entry_frames frames). N_eff feeds the gain and is
+                   the next frame's floor; the buffer is unchanged. N_pre = 0 at entry means no cap for the whole
+                   event. Latched once per event, cleared by a full reset. ncrest mode only (firmware Set B).
+
+    In g0 mode every ncrest-only field must be at its off value (crest_c None, k_post 0, stale_k 0, warmup_crest 3.4,
+    no adaptive hold, minimum tracking or cap), as firmware Set B requires; droop_corr is allowed in either mode.
 
     Decisions are made once per frame from the previous frame's estimate and this frame's samples: the window that
     straddles the previous frame can veto this frame's subframes only (the previous frame's last subframe was
     already learned), and the stale guard uses the whole frame. Supports non-overlapping subframes that tile the
-    frame (firmware 512 / 128 / 128). Arithmetic is float64, as in the rain_anomaly_analysis reference
-    (scripts/rain_measurement/cm4_noise_gate/cm4_gated_noise.py @ 5b6feee) this was ported from.
+    frame (firmware 512 / 128 / 128). Arithmetic is in the estimator's dtype: float32 as firmware; float64 reproduces
+    the rain_anomaly_analysis reference (scripts/rain_measurement/cm4_noise_gate/cm4_gated_noise.py @ 5b6feee) this
+    was ported from. Comparisons are strict, in the spec's form peak^2 > c^2 x (power + EPS_GATE), EPS_GATE = 1e-9.
+    In ncrest mode the gate's mask is the only learning veto: forced learning, learning during rain and
+    replenishment are refused (BandNoiseEstimatorConfig.validate()).
     """
     gate_mode: str = "g0"
     crest_c: Optional[float] = None
@@ -415,6 +433,7 @@ class NoiseGateConfig:
     mt_db: float = 0.0
     mt_win: int = 8
     mt_rank: int = 1
+    cap_mult: float = 0.0
 
     @property
     def mode(self) -> str:
@@ -442,13 +461,25 @@ class NoiseGateConfig:
             raise ValueError(f"mt_rank must be 1..3, got {self.mt_rank}")
         if self.mt_db < 0:
             raise ValueError("mt_db must be >= 0")
+        cm = self.cap_mult
+        if isinstance(cm, bool) or not isinstance(cm, (int, float, np.integer, np.floating)) or not (
+            float(cm) == 0.0 or (float(cm) in CAP_MULT_VALUES)
+        ):
+            raise ValueError(f"cap_mult must be 0 (off) or one of 2, 4, ..., 14 (firmware Set B), got {cm!r}")
         if self.mode == "ncrest":
             if self.crest_c is None or not float(self.crest_c) > 1.0:
                 raise ValueError("gate_mode 'ncrest' needs crest_c > 1")
             if not float(self.warmup_crest) > 1.0:
                 raise ValueError("gate_mode 'ncrest' needs warmup_crest > 1")
-        elif self.hold_db_per_sub > 0 or self.mt_db > 0:
-            raise ValueError("adaptive hold and minimum tracking need gate_mode 'ncrest'")
+        else:
+            # Mode 0 (G0) as firmware Set B carries it (CM4 proposal "Validation"; OTA encoder rev 20): every
+            # ncrest-only option off. droop_corr is allowed in either mode.
+            if self.crest_c not in (None, 0, 0.0) or int(self.k_post) or float(self.stale_k):
+                raise ValueError("gate_mode 'g0': crest_c, k_post and stale_k must be off (None / 0)")
+            if self.hold_db_per_sub > 0 or self.mt_db > 0 or float(self.cap_mult) or int(self.k_max):
+                raise ValueError("adaptive hold, minimum tracking and the pre-event cap need gate_mode 'ncrest'")
+            if int(self.mt_win) != 8 or int(self.mt_rank) != 1 or float(self.warmup_crest) != 3.4:
+                raise ValueError("gate_mode 'g0': warmup_crest must be 3.4, mt_win 8 and mt_rank 1 (firmware defaults)")
 
 
 # Firmware Set B presets as BandNoiseEstimatorProcessor params (OTA rev 20, schema 2; rain_anomaly_analysis
@@ -470,6 +501,7 @@ CM4_LEGACY = MappingProxyType({
     "gate.mt_db": 0.0,
     "gate.mt_win": 8,
     "gate.mt_rank": 1,
+    "gate.cap_mult": 0.0,
 })
 # First setting (TRIAL_B, measurement proposal rev 9): the compiled default of the new firmware. Opt-in here.
 CM4_FIRST_SETTING = MappingProxyType({
@@ -486,6 +518,7 @@ CM4_FIRST_SETTING = MappingProxyType({
     "gate.mt_db": 0.0,
     "gate.mt_win": 8,
     "gate.mt_rank": 1,
+    "gate.cap_mult": 0.0,
 })
 
 
@@ -497,18 +530,36 @@ def cm4_set_b(cfg: "BandNoiseEstimatorConfig") -> dict:
     return out
 
 
+def cm4_set_m(cfg: "BandNoiseEstimatorConfig") -> dict:
+    """The Set M binning values of a config (setm.*), plus the provisional compile-time r_alpha."""
+    return {f"setm.{f.name}": getattr(cfg.set_m, f.name) for f in fields(cfg.set_m)}
+
+
+def _same_value(a: Any, b: Any) -> bool:
+    """Equal by value: sequences and arrays element-wise (a JSON list equals the default tuple), dataclasses by field."""
+    if dataclasses.is_dataclass(a) and dataclasses.is_dataclass(b):
+        return type(a) is type(b) and all(_same_value(getattr(a, f.name), getattr(b, f.name)) for f in fields(a))
+    if isinstance(a, (list, tuple, np.ndarray)) or isinstance(b, (list, tuple, np.ndarray)):
+        try:
+            x, y = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+        except (TypeError, ValueError):
+            return False
+        return x.shape == y.shape and bool(np.array_equal(x, y))
+    return bool(a == b)
+
+
 def _non_set_b_at_defaults(cfg: "BandNoiseEstimatorConfig") -> bool:
     """True when every field outside Set B (q, beta, gate) equals BandNoiseEstimatorConfig()'s, dtype excepted."""
     ref = BandNoiseEstimatorConfig()
     for f in fields(cfg):
         if f.name in ("q", "beta", "gate", "dtype", "det"):
             continue
-        if getattr(cfg, f.name) != getattr(ref, f.name):
+        if not _same_value(getattr(cfg, f.name), getattr(ref, f.name)):
             return False
     for f in fields(cfg.det):
         if f.name in ("fs", "n_fft"):
             continue
-        if getattr(cfg.det, f.name) != getattr(ref.det, f.name):
+        if not _same_value(getattr(cfg.det, f.name), getattr(ref.det, f.name)):
             return False
     return True
 
@@ -519,8 +570,9 @@ def cm4_setting_name(cfg: "BandNoiseEstimatorConfig") -> str:
 
     Set B values are compared as they take effect (gate_mode 0/1 = 'g0'/'ncrest'; fields of options that are off are
     ignored). Any other BandNoiseEstimatorConfig or detector field away from its default (W, TTL, force_learn_all,
-    det.M_db, fw_zero_filter_state, ...) gives 'custom'; only dtype and the detector's fs / n_fft (copied from the
-    estimator) are not compared. So a run labelled 'legacy' ran today's logic and one labelled 'first_setting' ran the
+    det.M_db, fw_zero_filter_state, cap_entry_frames, Set M, ...) gives 'custom' (both presets keep Set M at today's
+    values, as the first CM4 deployment does); only dtype and the detector's fs / n_fft (copied from the estimator)
+    are not compared. So a run labelled 'legacy' ran today's logic and one labelled 'first_setting' ran the
     new firmware's default.
     """
     if not _non_set_b_at_defaults(cfg):
@@ -547,72 +599,94 @@ def cm4_setting_name(cfg: "BandNoiseEstimatorConfig") -> str:
 
 
 class NcrestLearningGate:
-    """Stateful ncrest learning gate (see NoiseGateConfig). One call per frame: mask(x_bp, n_sub_prev)."""
+    """Stateful ncrest learning gate (see NoiseGateConfig). One call per frame: mask(x_bp, n_sub_prev).
 
-    EPS = 1e-9
+    After each call: veto_crest / veto_hold / veto_mt (S bools: subframes kept out by a flagged window's own
+    subframes, by a hold only, by minimum tracking only), stale (the stale-floor guard was on) and warm (no floor).
+    """
 
-    def __init__(self, gate: NoiseGateConfig, *, subframes_per_frame: int):
+    EPS = 1e-9   # EPS_GATE
+
+    def __init__(self, gate: NoiseGateConfig, *, subframes_per_frame: int, dtype: type = np.float64):
         self.g = gate
         self.S = int(subframes_per_frame)
+        self.dtype = dtype
         self.reset()
 
     def reset(self) -> None:
-        self.prev: Optional[Tuple[float, float, float]] = None  # previous frame's last subframe: (peak, energy, sum)
+        dt = self.dtype
+        self.prev: Optional[Tuple[Any, Any, Any]] = None        # previous frame's last subframe: (peak, energy, sum)
         self.carry = 0                                           # subframes still to mark in the next frame
-        self.ehist = np.zeros(0)                                 # recent subframe energies (stale guard)
-        self.mthist = np.zeros(0)                                # recent subframe energies (minimum tracking)
+        self.ehist = np.zeros(0, dtype=dt)                       # recent subframe energies (stale guard)
+        self.mthist = np.zeros(0, dtype=dt)                      # recent subframe energies (minimum tracking)
         self.warm = False
+        self.stale = False
+        self.veto_crest = np.zeros(self.S, dtype=bool)
+        self.veto_hold = np.zeros(self.S, dtype=bool)
+        self.veto_mt = np.zeros(self.S, dtype=bool)
 
     def mask(self, x_bp: np.ndarray, n_sub: float) -> np.ndarray:
         """True = keep this subframe out of noise learning. n_sub = the previous frame's N_sub (0 in warm-up)."""
-        g, S = self.g, self.S
+        g, S, dt = self.g, self.S, self.dtype
         sub = x_bp.size // S
-        blk = np.asarray(x_bp).astype(np.float64).reshape(S, sub)
-        pk, e, sm = np.abs(blk).max(axis=1), (blk ** 2).sum(axis=1), blk.sum(axis=1)
+        blk = np.asarray(x_bp).astype(dt).reshape(S, sub)
+        pk, e, sm = np.abs(blk).max(axis=1), (blk * blk).sum(axis=1, dtype=dt), blk.sum(axis=1, dtype=dt)
         if self.prev is not None:                                # window straddling the previous frame
-            pk, e, sm = (np.concatenate([[self.prev[i]], a]) for i, a in enumerate((pk, e, sm)))
+            pk, e, sm = (np.concatenate([np.asarray([self.prev[i]], dtype=dt), a]) for i, a in enumerate((pk, e, sm)))
         off = pk.size - S
         pk2 = np.maximum(pk[:-1], pk[1:]) ** 2
-        win = 2 * sub
+        win = dt(2 * sub)
         pw, mx = (e[:-1] + e[1:]) / win, (sm[:-1] + sm[1:]) / win
-        plain = pk2 / (pw + self.EPS)
+        eps = dt(self.EPS)
+        plain_hit = pk2 > dt(g.warmup_crest) ** 2 * (pw + eps)
         e_cur = e[off:]
         hist = np.concatenate([self.ehist, e_cur])
         self.ehist = hist[-STALE_WIN:]
-        self.warm = n_sub <= 0.0
+        n = dt(n_sub)
+        self.warm = bool(n <= 0)
+        self.stale = False
         if self.warm:
-            hit = plain > float(g.warmup_crest) ** 2
+            hit = plain_hit
         else:
-            nn = np.sqrt(n_sub / sub)
-            hit = pk2 / (np.maximum(pw - 2.0 * nn * mx + nn * nn, 0.0) + self.EPS) > float(g.crest_c) ** 2
-            if g.stale_k > 0 and hist.size >= STALE_WIN and float(hist[-STALE_WIN:].min()) > g.stale_k * n_sub:
-                hit &= plain > float(g.warmup_crest) ** 2
+            nn = np.sqrt(n / dt(sub))
+            den = np.maximum(pw - dt(2.0) * nn * mx + nn * nn, dt(0.0))
+            hit = pk2 > dt(g.crest_c) ** 2 * (den + eps)
+            if g.stale_k > 0 and hist.size >= STALE_WIN and hist[-STALE_WIN:].min() > dt(g.stale_k) * n:
+                self.stale = True
+                hit &= plain_hit
         adapt = g.hold_db_per_sub > 0
         kmax = max(int(g.k_post), int(g.k_max) if adapt else 0)
-        m = np.zeros(S + kmax + 2, dtype=bool)
-        m[: min(self.carry, m.size)] = True
+        own = np.zeros(S + kmax + 2, dtype=bool)                 # a flagged window's own subframes
+        post = np.zeros(S + kmax + 2, dtype=bool)                # holds (carried from earlier frames or this one)
+        post[: min(self.carry, post.size)] = True
         hold = np.full(hit.size, int(g.k_post))
         if adapt and self.warm:                                  # no floor yet: fixed ADAPTIVE_WARMUP_HOLD (spec)
             hold[:] = ADAPTIVE_WARMUP_HOLD
         elif adapt:                                              # hold scaled to the window's height above the floor
-            L = 10.0 * np.log10(np.maximum(np.maximum(e[:-1], e[1:]), 1e-30) / n_sub)
-            hold = np.clip(np.ceil(L / g.hold_db_per_sub), int(g.k_post), int(g.k_max)).astype(int)
+            L = dt(10.0) * np.log10(np.maximum(np.maximum(e[:-1], e[1:]), dt(1e-30)) / n)
+            hold = np.clip(np.ceil(L / dt(g.hold_db_per_sub)), int(g.k_post), int(g.k_max)).astype(int)
         for j in np.flatnonzero(hit):
-            m[max(j - off, 0): j + 2 - off + int(hold[j])] = True
+            own[max(j - off, 0): j + 2 - off] = True
+            post[j + 2 - off: j + 2 - off + int(hold[j])] = True
+        m = own | post
+        mtv = np.zeros(S, dtype=bool)
         if g.mt_db > 0:                                          # learn only near the recent minimum
             h = np.concatenate([self.mthist, e_cur])
             w, r = int(g.mt_win), int(g.mt_rank)
 
-            def _ref(a: np.ndarray) -> float:
-                return float(np.partition(a, r - 1)[r - 1]) if a.size >= r else float(a.min())
+            def _ref(a: np.ndarray) -> Any:
+                return np.partition(a, r - 1)[r - 1] if a.size >= r else a.min()
 
-            mins = np.array([_ref(h[max(0, h.size - S + i - w + 1): h.size - S + i + 1]) for i in range(S)])
-            m[:S] |= e_cur > (10.0 ** (g.mt_db / 10.0)) * mins
-            self.mthist = h[-(w - 1):] if w > 1 else np.zeros(0)
+            mins = np.array([_ref(h[max(0, h.size - S + i - w + 1): h.size - S + i + 1]) for i in range(S)], dtype=dt)
+            mtv = e_cur > dt(10.0 ** (g.mt_db / 10.0)) * mins
+            self.mthist = h[-(w - 1):] if w > 1 else np.zeros(0, dtype=dt)
         over = np.flatnonzero(m[S:])
         self.carry = int(over[-1] + 1) if over.size else 0
         self.prev = (pk[-1], e[-1], sm[-1])
-        return m[:S]
+        self.veto_crest = own[:S].copy()
+        self.veto_hold = post[:S] & ~own[:S]
+        self.veto_mt = mtv & ~m[:S]
+        return m[:S] | mtv
 
 
 @dataclass
@@ -640,6 +714,20 @@ class BandNoiseFrameOut:
     E_hpf: float = 0.0
     # HPF droop-correction factor applied to M_band_fft / M_clean_fft (1.0 when gate.droop_corr is off).
     droop_ratio: float = 1.0
+    # Band FFT magnitude sum of the UNFILTERED input frame on the same legacy bins: firmware's drop_energy_level,
+    # the raw histogram's input (disdrometer_process_sample() bins the original buffer, not the HPF output).
+    drop_energy_level: float = 0.0
+    # Pre-event cap: the uncapped per-subframe estimate (N_raw) and whether the cap set N_sub this frame.
+    N_sub_raw: float = 0.0
+    cap_active: bool = False
+    # The estimator had an estimate this frame (buffer holds W_min entries); the floor the gate used (N_sub_prev).
+    estimate_valid: bool = False
+    n_sub_prev: float = 0.0
+    # ncrest gate: why each subframe was kept out (None in g0 mode), stale-floor guard on.
+    veto_crest: Optional[np.ndarray] = None
+    veto_hold: Optional[np.ndarray] = None
+    veto_mt: Optional[np.ndarray] = None
+    stale: bool = False
 
     # --- Rolling stats snapshot since last read/reset.
     # Buffer-health fields below are intended for external reset/telemetry logic.
@@ -686,6 +774,19 @@ class BandNoiseEnergyStats:
     noise_learned_subframe_count: int = 0
     noise_replenish_count: int = 0
     noise_effective_q: float = 0.0
+    # CM4 proposal, debug_info NC-block additions (counts over the report interval)
+    veto_crest_subframe_count: int = 0      # ncrest: subframes kept out by a flagged window
+    veto_hold_subframe_count: int = 0       # ncrest: by a hold only
+    veto_mt_subframe_count: int = 0         # ncrest: by minimum tracking only
+    veto_g0_subframe_count: int = 0         # g0: subframes kept out by NoiseFrameDetector
+    stale_frame_count: int = 0              # frames with the stale-floor guard on
+    warmup_frame_count: int = 0             # frames decided without a floor (previous estimate 0)
+    no_learn_run_max: int = 0               # longest run of frames with nothing learned, within the interval
+    gain_floor_frame_count: int = 0         # frames with the gain at the floor
+    n_pre: float = 0.0                      # event-entry estimate (0 = not latched or zero)
+    n_raw_max: float = 0.0                  # largest uncapped estimate
+    n_raw_over_trigger_frame_count: int = 0  # frames with N_raw > N_RAW_TRIGGER_MULT x N_pre (N_pre > 0 only)
+    cap_active_frame_count: int = 0         # frames in which the cap set the estimate
 
     @property
     def noise_energy_mean(self) -> float:
@@ -714,6 +815,18 @@ class BandNoiseEnergyStats:
             "noise_learned_subframe_count": int(self.noise_learned_subframe_count),
             "noise_replenish_count": int(self.noise_replenish_count),
             "noise_effective_q": float(self.noise_effective_q),
+            "veto_crest_subframe_count": int(self.veto_crest_subframe_count),
+            "veto_hold_subframe_count": int(self.veto_hold_subframe_count),
+            "veto_mt_subframe_count": int(self.veto_mt_subframe_count),
+            "veto_g0_subframe_count": int(self.veto_g0_subframe_count),
+            "stale_frame_count": int(self.stale_frame_count),
+            "warmup_frame_count": int(self.warmup_frame_count),
+            "no_learn_run_max": int(self.no_learn_run_max),
+            "gain_floor_frame_count": int(self.gain_floor_frame_count),
+            "n_pre": float(self.n_pre),
+            "n_raw_max": float(self.n_raw_max),
+            "n_raw_over_trigger_frame_count": int(self.n_raw_over_trigger_frame_count),
+            "cap_active_frame_count": int(self.cap_active_frame_count),
             "noise_energy_mean": float(self.noise_energy_mean),
             "rain_energy_mean": float(self.rain_energy_mean),
             "total_energy_mean": float(self.total_energy_mean),
@@ -789,6 +902,14 @@ class BandNoiseEstimatorConfig:
     # state). Only the first frames after a reset differ.
     fw_zero_filter_state: bool = False
 
+    # Pre-event cap (gate.cap_mult): N_pre is latched after this many frames from a full reset, the offline stand-in
+    # for the end of the 3 s event-entry check (int(3.0 * 11162) // 512 = 65, as the rain_anomaly_analysis cap
+    # evaluation). 0 = only when latch_pre_event() is called (streaming use).
+    cap_entry_frames: int = 65
+
+    # OTA Set M (CM4 binning: raw / NC histograms, t_nc); used by Cm4DsdAccumulator, not by the estimator itself.
+    set_m: Cm4SetMConfig = field(default_factory=Cm4SetMConfig)
+
     # detector config
     det: NoiseFrameDetectorConfig = field(default_factory=NoiseFrameDetectorConfig)
     # CM4 noise-learning gate (defaults = today's behaviour, CM4_LEGACY; CM4_FIRST_SETTING = new firmware default)
@@ -835,6 +956,17 @@ class BandNoiseEstimatorConfig:
         if (self.frame_len - self.subframe_len) % self.subhop != 0:
             raise ValueError("(frame_len - subframe_len) must be divisible by subhop to yield integer number of subframes")
         self.gate.validate()
+        self.set_m.validate()
+        if isinstance(self.cap_entry_frames, bool) or not isinstance(self.cap_entry_frames, (int, np.integer)) \
+                or self.cap_entry_frames < 0:
+            raise ValueError(f"cap_entry_frames must be an integer >= 0, got {self.cap_entry_frames!r}")
+        if self.gate.mode == "ncrest" and (
+            self.force_learn_all or self.learn_during_rain or self.noise_replenish_from_all_subframes
+        ):
+            raise ValueError(
+                "gate_mode 'ncrest': the gate's mask is the only learning veto (CM4 proposal); "
+                "force_learn_all, learn_during_rain and noise_replenish_from_all_subframes must be off"
+            )
         if self.gate.mode == "ncrest" and (
             self.subhop != self.subframe_len or self.frame_len % self.subframe_len != 0
         ):
@@ -892,7 +1024,8 @@ class BandNoiseEstimator:
         # (Attribute names are distinct from rain_anomaly_analysis cm4_gated_noise.py's subclass attributes,
         # gate / inv_h / n_sub_prev, so that reference keeps running unchanged on top of this class.)
         self.ncrest_gate = (
-            NcrestLearningGate(cfg.gate, subframes_per_frame=self.S) if cfg.gate.mode == "ncrest" else None
+            NcrestLearningGate(cfg.gate, subframes_per_frame=self.S, dtype=cfg.dtype)
+            if cfg.gate.mode == "ncrest" else None
         )
         self.gate_n_sub_prev = 0.0  # previous frame's per-subframe noise estimate (the gate's floor)
         self.droop_inv_h: Optional[np.ndarray] = None
@@ -905,6 +1038,11 @@ class BandNoiseEstimator:
                 w = np.clip(cfg.hp_cutoff_hz / (0.5 * cfg.fs), 1e-6, 0.999)
                 hpf64 = spsig.butter(cfg.hp_order, w, btype="highpass", output="sos")
                 self.droop_inv_h = 1.0 / np.abs(spsig.sosfreqz(hpf64, worN=f, fs=cfg.fs)[1])
+            # firmware holds the 14 constants as float32
+            self.droop_inv_h = np.asarray(self.droop_inv_h, dtype=cfg.dtype)
+        # Pre-event cap state (gate.cap_mult): None = not latched yet in this event; 0 = no cap for this event.
+        self.cap_n_pre: Optional[float] = None
+        self._no_learn_run = 0
 
         # Noise buffer: single continuous subframe stream
         self.W = int(cfg.W)  # number of recent noise samples retained
@@ -949,11 +1087,23 @@ class BandNoiseEstimator:
         self._need_zi_seed = True
 
         self.frame_idx = 0
+        self.cap_n_pre = None            # new event: N_pre cleared
+        self._no_learn_run = 0
         self.reset_noise_estimator()
         self.reset_energy_stats()
         self.det.reset()
         if self.ncrest_gate is not None:
             self.ncrest_gate.reset()
+
+    def latch_pre_event(self) -> None:
+        """End of the event-entry check: latch N_pre = the latest estimate, once per event (cleared by reset()).
+
+        With cap_entry_frames > 0 the estimator calls this itself after that many frames. N_pre = 0 means no cap for
+        the whole event (CM4 proposal; the rain_anomaly_analysis reference instead retries after a zero estimate).
+        """
+        if self.cap_n_pre is None:
+            self.cap_n_pre = float(self.gate_n_sub_prev)
+            self.energy_stats.n_pre = float(self.cap_n_pre)
 
 
     def reset_noise_estimator(self) -> None:
@@ -1037,26 +1187,14 @@ class BandNoiseEstimator:
         return float(self.noise_ema)
 
     def reset_energy_stats(self) -> None:
-        """Clear accumulated telemetry energy statistics."""
+        """Clear accumulated telemetry energy statistics (N_pre is event-scoped and stays reported)."""
         self.energy_stats = BandNoiseEnergyStats()
+        n_pre = getattr(self, "cap_n_pre", None)
+        self.energy_stats.n_pre = float(n_pre) if n_pre else 0.0
 
     def get_energy_stats(self) -> BandNoiseEnergyStats:
         """Return a snapshot of accumulated telemetry energy statistics without resetting."""
-        return BandNoiseEnergyStats(
-            noise_energy_sum=float(self.energy_stats.noise_energy_sum),
-            rain_energy_sum=float(self.energy_stats.rain_energy_sum),
-            total_energy_sum=float(self.energy_stats.total_energy_sum),
-            noise_frame_count=int(self.energy_stats.noise_frame_count),
-            rain_frame_count=int(self.energy_stats.rain_frame_count),
-            total_frame_count=int(self.energy_stats.total_frame_count),
-            noise_buffer_valid_count=int(self.energy_stats.noise_buffer_valid_count),
-            noise_buffer_min_valid_count=int(self.energy_stats.noise_buffer_min_valid_count),
-            noise_buffer_underflow_frame_count=int(self.energy_stats.noise_buffer_underflow_frame_count),
-            frames_since_noise_update=int(self.energy_stats.frames_since_noise_update),
-            noise_learned_subframe_count=int(self.energy_stats.noise_learned_subframe_count),
-            noise_replenish_count=int(self.energy_stats.noise_replenish_count),
-            noise_effective_q=float(self.energy_stats.noise_effective_q),
-        )
+        return dataclasses.replace(self.energy_stats)
 
     def read_and_reset_energy_stats(self) -> BandNoiseEnergyStats:
         """
@@ -1134,6 +1272,8 @@ class BandNoiseEstimator:
         x = np.asarray(frame, dtype=self.dtype)
         if x.ndim != 1 or x.size != self.N:
             raise ValueError(f"frame must be 1-D length {self.N}")
+        # Raw path (legacy DSD): band magnitude sum of the unfiltered frame, as device_dsd_processing_emulator.
+        drop_energy_level = float(np.abs(np.fft.rfft(x))[self.band_b0:self.band_b1 + 1].sum(dtype=self.dtype))
 
         # seed filter states
         if self._need_zi_seed:
@@ -1215,15 +1355,16 @@ class BandNoiseEstimator:
             fft_power=P_fft,
         )
         # ncrest mode: the gate decides which subframes are learned; the detector above still gives fft_rain_frame.
+        n_sub_prev = float(self.gate_n_sub_prev)
         if self.ncrest_gate is not None:
-            rain_submask = self.ncrest_gate.mask(x_bp, self.gate_n_sub_prev)
+            rain_submask = self.ncrest_gate.mask(x_bp, n_sub_prev)
 
         # HPF droop correction of the output-band FFT magnitudes (applied to M_band_fft / M_clean_fft below).
         droop_ratio = 1.0
         if self.droop_inv_h is not None:
-            band_mag = np.sqrt(np.asarray(P_fft, dtype=np.float64)[band_slice])
-            s = float(band_mag.sum())
-            droop_ratio = float((band_mag * self.droop_inv_h).sum() / s) if s > 0 else 1.0
+            band_mag = np.sqrt(np.asarray(P_fft[band_slice], dtype=self.dtype))   # sqrt(re^2 + im^2), as CMSIS
+            s = band_mag.sum(dtype=self.dtype)
+            droop_ratio = float((band_mag * self.droop_inv_h).sum(dtype=self.dtype) / s) if s > 0 else 1.0
 
         # Expire stale noise samples before deciding whether fallback replenishment
         # is needed; otherwise a full-but-stale buffer can suppress replenishment.
@@ -1262,6 +1403,7 @@ class BandNoiseEstimator:
             self.frames_since_noise_update = 0
         else:
             self.frames_since_noise_update += 1
+        self._no_learn_run = 0 if (learned_count + replenish_count) > 0 else self._no_learn_run + 1
 
         # --- Adaptive q update ---
         if bool(cfg.noise_q_adapt_enable):
@@ -1281,10 +1423,19 @@ class BandNoiseEstimator:
                 1.0 - 1e-6,
             ))
 
-        N_sub_scalar = self._estimate_noise_scalar()  # noise per-subframe energy
+        N_sub_scalar = self._estimate_noise_scalar()  # noise per-subframe energy (N_raw)
+        estimate_valid = int(self.count_valid) >= int(cfg.W_min)
+        N_raw = float(N_sub_scalar)
+        cap_active = False
+        if cfg.gate.cap_mult > 0 and self.cap_n_pre:           # pre-event cap: N_eff = min(N_raw, cap x N_pre)
+            ceil = float(self.dtype(cfg.gate.cap_mult) * self.dtype(self.cap_n_pre))
+            if N_raw > ceil:
+                N_sub_scalar, cap_active = ceil, True
         N_sub = np.full(self.S, N_sub_scalar, dtype=self.dtype)
         N_E_raw = float(self.S * N_sub_scalar)
-        self.gate_n_sub_prev = float(N_sub[0])
+        self.gate_n_sub_prev = float(N_sub[0])                 # N_eff latched as the next frame's floor
+        if cfg.cap_entry_frames > 0 and self.cap_n_pre is None and self.frame_idx >= int(cfg.cap_entry_frames):
+            self.latch_pre_event()
 
         # Optional: outer smoothing on total noise (asymmetric EMA)
         #  - Rising (attack): fast when NOT raining, slow when raining
@@ -1313,6 +1464,20 @@ class BandNoiseEstimator:
             total_energy=Eb,
             noise_energy_est=N_E,
         )
+        st, gt = self.energy_stats, self.ncrest_gate
+        if gt is not None:
+            st.veto_crest_subframe_count += int(gt.veto_crest.sum())
+            st.veto_hold_subframe_count += int(gt.veto_hold.sum())
+            st.veto_mt_subframe_count += int(gt.veto_mt.sum())
+            st.stale_frame_count += int(gt.stale)
+        else:
+            st.veto_g0_subframe_count += int(np.count_nonzero(~learn_mask))   # actually kept out of learning
+        st.warmup_frame_count += int(n_sub_prev <= 0.0)
+        st.no_learn_run_max = max(int(st.no_learn_run_max), min(int(self._no_learn_run), int(st.total_frame_count)))
+        st.n_raw_max = max(float(st.n_raw_max), N_raw)
+        if self.cap_n_pre:
+            st.n_raw_over_trigger_frame_count += int(N_raw > N_RAW_TRIGGER_MULT * float(self.cap_n_pre))
+        st.cap_active_frame_count += int(cap_active)
 
         # Wiener-like gain using primary-band energy Eb and estimated noise energy N_E.
         # M_clean is the required noise-suppressed amplitude-like output for this band.
@@ -1321,6 +1486,7 @@ class BandNoiseEstimator:
         G_pow = num / den
         G_mag = float(np.sqrt(np.clip(G_pow, 0.0, 1.0)))
         G_mag = float(np.clip(G_mag, cfg.gain_floor, 1.0))
+        st.gain_floor_frame_count += int(G_mag <= cfg.gain_floor)
         M_clean = float(Mb * G_mag)
         M_clean_fft = float(Mb_fft * G_mag)
         if droop_ratio != 1.0:
@@ -1344,6 +1510,15 @@ class BandNoiseEstimator:
             E_band_fft=Eb_fft,
             E_hpf=E_hpf_frame,
             droop_ratio=droop_ratio,
+            drop_energy_level=drop_energy_level,
+            N_sub_raw=N_raw,
+            cap_active=cap_active,
+            estimate_valid=bool(estimate_valid),
+            n_sub_prev=n_sub_prev,
+            veto_crest=None if gt is None else gt.veto_crest.copy(),
+            veto_hold=None if gt is None else gt.veto_hold.copy(),
+            veto_mt=None if gt is None else gt.veto_mt.copy(),
+            stale=False if gt is None else bool(gt.stale),
             noise_energy_sum=float(self.energy_stats.noise_energy_sum),
             rain_energy_sum=float(self.energy_stats.rain_energy_sum),
             total_energy_sum=float(self.energy_stats.total_energy_sum),

@@ -166,7 +166,8 @@ This is a different, narrower module from CM7's spectral noise processor
   changes this in a new firmware whose compiled default is the **first setting**, `CM4_FIRST_SETTING`: the
   ncrest learning gate (section 2.2.1), q 0.45, `k_post` 3 and HPF droop correction; the legacy preset stays
   selectable by one OTA Set B command (0x0210 rev 20). In Python the new logic runs only when asked for:
-  pass `CM4_FIRST_SETTING` (or set `gate.*` fields). Every `BandNoiseEstimatorProcessor` result names what
+  pass `CM4_FIRST_SETTING` (or set `gate.*` / `setm.*` fields; every option the proposal defines is here, off by
+  default, so it can be ported and switched on by OTA). Every `BandNoiseEstimatorProcessor` result names what
   ran in `cm4_setting`: `"legacy"` or `"first_setting"` when the Set B values equal that preset and every
   other setting is at its default (precision aside), otherwise `"custom"`. The state also holds the Set B values
   (`cm4_set_b`). The Python default moves to the first setting when that firmware ships.
@@ -227,14 +228,35 @@ ncrest^2 = max|x|^2 / (mean x^2 − 2·N·mean x + N^2)      flagged if ncrest >
   a window also needs plain crest > `warmup_crest`.
 - A flagged window keeps its 2 subframes and the next `k_post` (3) out of learning, carried into the next
   frame. Decisions are made once per frame: the straddling window can veto only this frame's subframes.
-- Options, off in the first setting: adaptive hold (`hold_db_per_sub`, `k_max` ≤ 4; `k_post` is then the
-  minimum hold) and minimum tracking (`mt_db`, `mt_win` 4/6/8, `mt_rank` 1–3). The proposal's pre-event
-  cap is not ported.
+- Options, off in the first setting:
+  - adaptive hold (`hold_db_per_sub`, `k_max` ≤ 4; `k_post` is then the minimum hold; in warm-up the hold is a
+    fixed 2 subframes);
+  - minimum tracking (`mt_db`, `mt_win` 4/6/8, `mt_rank` 1–3);
+  - **pre-event cap** (`cap_mult`, 0 = off, firmware 2, 4, …, 14): `N_eff = min(N_raw, cap_mult × N_pre)`, where
+    `N_pre` is the estimate at the end of the event-entry check. `N_eff` feeds the gain and is the next frame's floor;
+    the buffer is unchanged. `N_pre` is latched once per event and cleared by a full reset; `N_pre = 0` at entry
+    means no cap for that event. Offline, `cap_entry_frames` (65 = 3 s) frames after a reset stand in for the entry
+    check; streaming code can set it to 0 and call `latch_pre_event()`.
+- In G0 mode every ncrest-only field must be off (`crest_c` None, `k_post` 0, `stale_k` 0, `warmup_crest` 3.4, no
+  adaptive hold, minimum tracking or cap), as firmware Set B requires; droop correction is allowed in either mode.
+- In ncrest mode the gate's mask is the only learning veto: `force_learn_all`, `learn_during_rain` and replenishment
+  are refused by `validate()`.
+- Each frame reports why subframes were kept out (`veto_crest` / `veto_hold` / `veto_mt`, disjoint, OR = the mask),
+  whether the stale guard was on (`stale`), the floor it used (`n_sub_prev`), and the cap's `N_sub_raw` and
+  `cap_active`.
 
-The gate's arithmetic is float64. With every `NoiseGateConfig` option and with `fw_zero_filter_state`, the
-outputs match the rain_anomaly_analysis reference (`scripts/rain_measurement/cm4_noise_gate/cm4_gated_noise.py`
-@ `5b6feee`) exactly, frame by frame, on 45 field clips. On the same clips, `CM4_LEGACY` is bit-identical to
-the pre-gate code. Full specification and evaluation: the CM4 measurement proposal and OTA 0x0210 rev 20.
+**Precision.** The gate, the droop table and the droop factor run in the estimator's dtype: float32 as in firmware,
+float64 to reproduce the evaluated reference. Comparisons are strict, in the spec's form
+`peak² > c² × (power + EPS_GATE)`, `EPS_GATE = 1e-9`.
+
+**Parity** (45 field clips, 30 ds36_rain + 15 ds36_gust). In float64, every option (adaptive hold, minimum tracking,
+cap ×4 and ×2 with adaptive hold, beta, `fw_zero_filter_state`) matches the rain_anomaly_analysis reference
+(`scripts/rain_measurement/cm4_noise_gate/cm4_gated_noise.py` @ `5b6feee`) exactly, frame by frame. In float32 the
+masks, estimates and gains still match it exactly; the droop-corrected magnitudes differ by at most 4.5e-7
+(relative), from the float32 droop factor. `CM4_LEGACY` is bit-identical to the pre-gate code. One difference from
+the reference is deliberate: after a zero entry estimate the reference retries the cap's latch, while the spec (and
+this code) leaves the cap off for that event. Full specification and evaluation: the CM4 measurement proposal and
+OTA 0x0210 rev 20.
 
 ### 2.3 Suppression
 
@@ -279,12 +301,20 @@ Use True for firmware parity vectors.
 ### 2.5 Telemetry and the batch adapter
 
 - `BandNoiseEnergyStats`: rolling `total_energy_sum`, `rain_energy_sum`, `noise_energy_sum` and
-  buffer-health counters (`noise_buffer_underflow_frame_count`, `frames_since_noise_update`), read and
-  cleared once per report interval with `read_and_reset_energy_stats()` (once a minute on the device).
+  buffer-health counters (`noise_buffer_underflow_frame_count` = frames with no estimate, `frames_since_noise_update`,
+  `noise_buffer_min_valid_count`), read and cleared once per report interval with `read_and_reset_energy_stats()`
+  (once a minute on the device). The CM4 proposal's debug_info NC-block additions are counted there too: vetoed
+  subframes by cause (`veto_crest_` / `veto_hold_` / `veto_mt_subframe_count`; `veto_g0_subframe_count` in G0
+  mode), `stale_frame_count`, `warmup_frame_count`, `no_learn_run_max` (longest run of frames with nothing
+  learned, within the interval), `gain_floor_frame_count`, `n_pre`, `n_raw_max`, `n_raw_over_trigger_frame_count`
+  (N_raw > 4 × N_pre, N_pre > 0 only) and `cap_active_frame_count`. The threshold-dependent ones (frames pushed
+  under the threshold and their raw W, mean gain above it) are in the histogram report (section 2.7). Processed /
+  expected frames, frame overruns, the Set B generation and the block version are firmware-only.
 - `BandNoiseEstimatorProcessor`: wraps the estimator for `audio_processing_framework`. It takes a mono
   array and a params dict (nested `det.*` and `gate.*` overrides allowed; an unknown `gate.*` key raises;
-  presets `CM4_FIRST_SETTING` and `CM4_LEGACY` are params dicts; `results` and `state` carry `cm4_setting`,
-  `state` also `cm4_set_b`), frames at `hop == frame_len` (required:
+  presets `CM4_FIRST_SETTING` and `CM4_LEGACY` are params dicts; `setm.*` keys set Set M, section 2.7; an unknown
+  `setm.*` key raises; `results` and `state` carry `cm4_setting`, `state` also `cm4_set_b` and `cm4_set_m`), frames
+  at `hop == frame_len` (required:
   IIR state carries across frames), and returns `(results_dict, state_dict)`. `state_dict` has per-frame
   arrays of the `BandNoiseFrameOut` fields (`M_band`, `E_band`, `N_E`, `subE`, `G_mag`, `M_clean`,
   `M_clean_fft`, …), and `results_dict` has summary medians; the energy stats appear once, as a
@@ -323,7 +353,43 @@ field (new firmware, not in pluvira `master`).
 | `gate.droop_corr` | Set B `droop_corr` | off (first setting on) | HPF droop correction of the band bins |
 | `gate.hold_db_per_sub`, `gate.k_max` | Set B, same names | 0, 0 | Adaptive hold (off) |
 | `gate.mt_db`, `gate.mt_win`, `gate.mt_rank` | Set B, same names | 0, 8, 1 | Minimum tracking (off) |
+| `gate.cap_mult` | Set B `cap_mult` | 0 | Pre-event cap (off) |
+| `cap_entry_frames` | event entry = end of the 3 s check (`disdrometer.c`) | 65 | Offline stand-in for event entry (0 = `latch_pre_event()` only) |
 | `fw_zero_filter_state` | firmware always zeroes | False | Filter state after reset |
+| `set_m.t_raw` (`setm.t_raw`) | `RAIN_ENERGY_THRESHOLD`; Set M `t_raw` | 0.6 | Raw histogram count threshold and origin |
+| `set_m.e_min`, `set_m.t_max`, `set_m.nc_c` | Set M, same names | 0.6, 0.6, 0 | NC count threshold `t_nc` (section 2.7) |
+| `set_m.log_factor` | `RAIN_LOG_FACTOR`; Set M `log_factor` | 0.6 | Bin width, both histograms |
+| `set_m.dsd_raw_nc`, `set_m.calibration_id` | Set M, same names | raw, 0 | `dsd_raw` source; cloud calibration ID (a label here) |
+| `set_m.r_alpha` | R averaging rate, compile-time, value to come | 0.05 (provisional) | R's running average |
+
+### 2.7 Raw and noise-cancelled histograms (`cm4_dsd.py`, Set M)
+
+`Cm4DsdAccumulator` bins each frame as firmware does (`disdrometer_legacy.c` `accumulate_histogram` /
+`accumulate_nc_histogram`), with the OTA rev 20 thresholds:
+
+```
+raw:  counts if E > t_raw,      bin = floor(ln(1 + (E − t_raw)·factor) / ln 1.13), 0..31;   W_raw += E
+NC:   t_nc = min(E_min + c·R, t_max), or t_max while R is not valid
+      counts if M_clean_fft > t_nc, bin from (M_clean_fft − t_nc);                     W_nc += M_clean_fft − (t_nc − E_min)
+NC bin weights: E_min + (1.13^k − 1) / factor      (raw: t_raw + …), so the calibration does not move with t_nc
+R = running average of M_clean_fft over frames with fft_rain_frame = 0
+```
+
+`E` is `drop_energy_level`: the band magnitude sum of the **unfiltered** frame on the legacy bins, as firmware's
+raw path (`disdrometer_process_sample()` bins the original buffer) and the legacy emulator compute it, so no HPF and no
+droop correction. The NC path uses `M_clean_fft` (HPF path, corrected when droop correction is on). Set M values must
+lie on the OTA grids (thresholds and factor in 0.005 steps, `c` in 0.1 steps), as the encoder requires. With the defaults (0.6 / 0.6 / 0.6, c 0)
+both are today's histograms. `dsd_raw_nc` selects which one is reported as `dsd_raw`.
+
+R's averaging rate and seeding are compile-time constants still to be set from simulations. Here, provisionally: R
+starts empty at reset; a frame updates R only when `fft_rain_frame` is 0 and the estimator has an estimate; the first
+such frame seeds R, later ones apply `R += r_alpha·(M_clean_fft − R)`; a frame's `t_nc` uses R from earlier frames.
+
+The processor's state has per-frame `t_nc`, `R`, `r_valid`, `raw_bin`, `nc_bin` (−1 = not counted) and the report
+`state["dsd"]`: both histograms, `dsd_raw`, the weighted sums and counts, `pushed_under_frames` and
+`pushed_under_raw_w` (raw counts, NC does not), `mean_gain_above_t_raw` (mean gain over frames the raw histogram
+counts) and the range of `t_nc`. The processor reports a clip as one interval; streaming code calls
+`read_and_reset()` once a minute (R carries on; `reset()` clears it with the estimator).
 
 ## 3. Evaluated behaviour
 
@@ -370,7 +436,10 @@ Sources (rain_anomaly_analysis; files from open PRs appear at these links once m
 - The band-noise skip while the scratch area is in use (section 2, Status) is from reading the source;
   how often it happens on devices hasn't been measured.
 - HW3.5 microphones and gain differ from HW3.0; none of the results above have been repeated on HW3.5.
-- The emulator doesn't model the noise-cancelled histogram (`nc_energy_histogram`, section 1 fed by `M_clean_fft`)
-  that firmware builds alongside the legacy one (section 1.2).
+- The legacy DSD emulator (section 1.2) doesn't model the noise-cancelled histogram. `BandNoiseEstimatorProcessor`
+  now bins it per frame (section 2.7), but that hasn't been compared with device data.
+- Provisional choices to settle with the firmware port: R's averaging rate (`r_alpha`) and seeding (section 2.7), and
+  the frames over which the NC block's "mean gain above the threshold" is taken (here: frames the raw histogram
+  counts).
 - Whether a full-minute audio recording and the device's `dsd_raw` row for the same minute cover the same audio
   hasn't been checked, so a direct emulator-vs-device comparison on those minutes is not yet validated.
