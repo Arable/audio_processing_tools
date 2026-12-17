@@ -977,6 +977,9 @@ class BandNoiseEstimatorConfig:
     noise_q_replenish_alpha: float = 0.2
     noise_q_normal_alpha: float = 0.1
 
+    # detector config
+    det: NoiseFrameDetectorConfig = field(default_factory=NoiseFrameDetectorConfig)
+
     # Filter state after reset(). False: HPF/BPF states seeded at steady state scaled by the first sample.
     # True: zero states, as firmware (band_noise_dsd_reset() clears filters_init; the CMSIS biquad init zeroes the
     # state). Only the first frames after a reset differ.
@@ -990,8 +993,6 @@ class BandNoiseEstimatorConfig:
     # OTA Set M (CM4 binning: raw / NC histograms, t_nc); used by Cm4DsdAccumulator, not by the estimator itself.
     set_m: Cm4SetMConfig = field(default_factory=Cm4SetMConfig)
 
-    # detector config
-    det: NoiseFrameDetectorConfig = field(default_factory=NoiseFrameDetectorConfig)
     # CM4 noise-learning gate (defaults = today's behaviour, CM4_LEGACY; CM4_FIRST_SETTING = new firmware default)
     gate: NoiseGateConfig = field(default_factory=NoiseGateConfig)
 
