@@ -66,14 +66,14 @@ def test_defaults_are_todays_behaviour():
     assert (g.hold_db_per_sub, g.k_max, g.mt_db, g.mt_win, g.mt_rank) == (0.0, 0, 0.0, 8, 1)
     assert cfg.fw_zero_filter_state is False
     est = BandNoiseEstimator(cfg)
-    assert est.gate is None and est.inv_h is None
+    assert est.ncrest_gate is None and est.droop_inv_h is None
     assert cm4_setting_name(cfg) == "legacy"
 
 
 def test_first_setting_preset_turns_new_logic_on():
     cfg = BandNoiseEstimatorProcessor()._build_config({**FW, **CM4_FIRST_SETTING})
     est = BandNoiseEstimator(cfg)
-    assert est.gate is not None and est.inv_h is not None and cfg.q == 0.45
+    assert est.ncrest_gate is not None and est.droop_inv_h is not None and cfg.q == 0.45
     assert cm4_setting_name(cfg) == "first_setting"
     x = _clip()
     _, a = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING})
@@ -124,7 +124,25 @@ def test_legacy_preset_matches_pre_gate_outputs(dtype):
     assert golden[f"{dtype}/rain_submask"].any() and not golden[f"{dtype}/rain_submask"].all()
     assert np.all(st["droop_ratio"] == 1.0)
     est = BandNoiseEstimator(BandNoiseEstimatorProcessor()._build_config({**FW, **CM4_LEGACY}))
-    assert est.gate is None and est.inv_h is None and est.cfg.q == 0.30
+    assert est.ncrest_gate is None and est.droop_inv_h is None and est.cfg.q == 0.30
+
+
+def test_subclass_attribute_names_do_not_collide():
+    """rain_anomaly_analysis cm4_gated_noise.py subclasses BandNoiseEstimator and sets gate / inv_h / n_sub_prev on
+    it. Those names must not drive this class's own gate or droop correction: legacy outputs stay the golden ones."""
+    class Sub(BandNoiseEstimator):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.gate = object()                          # the reference's own NoiseGateConfig
+            self.inv_h = np.full(14, 2.0)                 # the reference's own droop table
+            self.n_sub_prev = 0.0
+
+    golden = np.load(GOLDEN)
+    est = Sub(BandNoiseEstimatorConfig(dtype=np.float32))
+    est.reset()
+    x = _clip()
+    m = np.array([est.process_frame(x[i * N:(i + 1) * N]).M_band_fft for i in range(x.size // N)])
+    np.testing.assert_array_equal(m.astype(np.float32), golden["float32/M_band_fft"])
 
 
 def test_first_setting_differs_from_legacy():
@@ -274,11 +292,11 @@ def test_estimator_feeds_previous_frame_floor_and_floor_reset_rewarms():
     x = _clip()
     for i in range(40):
         est.process_frame(x[i * N:(i + 1) * N])
-    assert est.n_sub_prev > 0 and not est.gate.warm
+    assert est.gate_n_sub_prev > 0 and not est.ncrest_gate.warm
     est.reset_noise_estimator()
-    assert est.n_sub_prev == 0.0
+    assert est.gate_n_sub_prev == 0.0
     est.process_frame(x[40 * N:41 * N])
-    assert est.gate.warm
+    assert est.ncrest_gate.warm
 
 
 # ---------------------------------------------------------------- droop correction
@@ -288,15 +306,15 @@ def test_droop_ratio_matches_hpf_response():
     assert (est.band_b0, est.band_b1) == (20, 33)
     f = np.arange(20, 34) * FS / N
     hpf = spsig.butter(4, 350.0, btype="highpass", fs=FS, output="sos")
-    np.testing.assert_allclose(est.inv_h, 1.0 / np.abs(spsig.sosfreqz(hpf, worN=f, fs=FS)[1]))
-    assert np.all(est.inv_h >= 1.0)
+    np.testing.assert_allclose(est.droop_inv_h, 1.0 / np.abs(spsig.sosfreqz(hpf, worN=f, fs=FS)[1]))
+    assert np.all(est.droop_inv_h >= 1.0)
 
     x = _clip(1)
     _, on = BandNoiseEstimatorProcessor().run(x, {**FW, **CM4_FIRST_SETTING, "dtype": "float64"})
     _, off = BandNoiseEstimatorProcessor().run(
         x, {**FW, **CM4_FIRST_SETTING, "dtype": "float64", "gate.droop_corr": False})
     r = on["droop_ratio"]
-    assert np.all(r > 1.0) and np.all(r <= est.inv_h.max())
+    assert np.all(r > 1.0) and np.all(r <= est.droop_inv_h.max())
     np.testing.assert_allclose(on["M_band_fft"], off["M_band_fft"] * r, rtol=1e-12)
     np.testing.assert_array_equal(on["N_sub"], off["N_sub"])           # detector, buffer and gain are unchanged
     np.testing.assert_array_equal(on["G_mag"], off["G_mag"])

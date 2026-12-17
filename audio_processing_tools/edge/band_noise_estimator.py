@@ -860,20 +860,22 @@ class BandNoiseEstimator:
         self.det = NoiseFrameDetector(cfg.det, subframes_per_frame=self.S)
 
         # Optional ncrest learning gate and HPF droop correction (NoiseGateConfig)
-        self.gate = (
+        # (Attribute names are distinct from rain_anomaly_analysis cm4_gated_noise.py's subclass attributes,
+        # gate / inv_h / n_sub_prev, so that reference keeps running unchanged on top of this class.)
+        self.ncrest_gate = (
             NcrestLearningGate(cfg.gate, subframes_per_frame=self.S) if cfg.gate.mode == "ncrest" else None
         )
-        self.n_sub_prev = 0.0  # previous frame's per-subframe noise estimate (the gate's floor)
-        self.inv_h: Optional[np.ndarray] = None
+        self.gate_n_sub_prev = 0.0  # previous frame's per-subframe noise estimate (the gate's floor)
+        self.droop_inv_h: Optional[np.ndarray] = None
         if cfg.gate.droop_corr:
             f = np.arange(self.band_b0, self.band_b1 + 1) * cfg.fs / self.N
             if self.hpf_sos is None:
-                self.inv_h = np.ones(f.size)
+                self.droop_inv_h = np.ones(f.size)
             else:
                 # float64 design of the HPF actually applied (same normalised cutoff as _design_hpf)
                 w = np.clip(cfg.hp_cutoff_hz / (0.5 * cfg.fs), 1e-6, 0.999)
                 hpf64 = spsig.butter(cfg.hp_order, w, btype="highpass", output="sos")
-                self.inv_h = 1.0 / np.abs(spsig.sosfreqz(hpf64, worN=f, fs=cfg.fs)[1])
+                self.droop_inv_h = 1.0 / np.abs(spsig.sosfreqz(hpf64, worN=f, fs=cfg.fs)[1])
 
         # Noise buffer: single continuous subframe stream
         self.W = int(cfg.W)  # number of recent noise samples retained
@@ -921,8 +923,8 @@ class BandNoiseEstimator:
         self.reset_noise_estimator()
         self.reset_energy_stats()
         self.det.reset()
-        if self.gate is not None:
-            self.gate.reset()
+        if self.ncrest_gate is not None:
+            self.ncrest_gate.reset()
 
 
     def reset_noise_estimator(self) -> None:
@@ -947,7 +949,7 @@ class BandNoiseEstimator:
         self.noise_effective_q = float(self.cfg.q)
         self.N_E_smooth = 0.0
         # The gate's floor goes too, so the next frame is warm-up.
-        self.n_sub_prev = 0.0
+        self.gate_n_sub_prev = 0.0
 
 
     def _push_stream(self, v: float) -> None:
@@ -1184,15 +1186,15 @@ class BandNoiseEstimator:
             fft_power=P_fft,
         )
         # ncrest mode: the gate decides which subframes are learned; the detector above still gives fft_rain_frame.
-        if self.gate is not None:
-            rain_submask = self.gate.mask(x_bp, self.n_sub_prev)
+        if self.ncrest_gate is not None:
+            rain_submask = self.ncrest_gate.mask(x_bp, self.gate_n_sub_prev)
 
         # HPF droop correction of the output-band FFT magnitudes (applied to M_band_fft / M_clean_fft below).
         droop_ratio = 1.0
-        if self.inv_h is not None:
+        if self.droop_inv_h is not None:
             band_mag = np.sqrt(np.asarray(P_fft, dtype=np.float64)[band_slice])
             s = float(band_mag.sum())
-            droop_ratio = float((band_mag * self.inv_h).sum() / s) if s > 0 else 1.0
+            droop_ratio = float((band_mag * self.droop_inv_h).sum() / s) if s > 0 else 1.0
 
         # Expire stale noise samples before deciding whether fallback replenishment
         # is needed; otherwise a full-but-stale buffer can suppress replenishment.
@@ -1253,7 +1255,7 @@ class BandNoiseEstimator:
         N_sub_scalar = self._estimate_noise_scalar()  # noise per-subframe energy
         N_sub = np.full(self.S, N_sub_scalar, dtype=self.dtype)
         N_E_raw = float(self.S * N_sub_scalar)
-        self.n_sub_prev = float(N_sub[0])
+        self.gate_n_sub_prev = float(N_sub[0])
 
         # Optional: outer smoothing on total noise (asymmetric EMA)
         #  - Rising (attack): fast when NOT raining, slow when raining

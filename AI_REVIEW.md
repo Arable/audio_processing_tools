@@ -55,6 +55,20 @@ No findings in the change ("consistent with intended behaviour"). Findings again
 (classifier return unpacking, integer frame classes used as a mask, peak fields read from the wrong level): for the
 separate PR.
 
+### Self-check after round 5: reference on the new code (2026-12-17)
+
+Running the raa reference on top of this branch (as raa will after a pin move) crashed: the reference subclass sets
+`gate`, `inv_h` and `n_sub_prev` on the estimator, which this branch also used (`reset()` called `.reset()` on the
+reference's config; its `inv_h` would also have switched this class's droop correction on, applying it twice).
+**Fixed:** the estimator's attributes are now `ncrest_gate`, `droop_inv_h`, `gate_n_sub_prev`; regression test
+`test_subclass_attribute_names_do_not_collide`. On 45 clips the reference on this branch now equals the reference on
+`origin/main` exactly, in all 7 reference configurations.
+
+### Round 6 (2026-12-17, Codex `codex review --uncommitted`, attribute rename)
+
+No findings in the change ("rename appears consistent"). Findings again only in untracked `backend/` (adds: an empty
+rain / non-rain frame selection falls back to all frames): for the separate PR.
+
 ### Parity checks run alongside (not in the test suite)
 
 45 field clips (30 ds36 rain, 15 ds36 gust; rain_anomaly_analysis `p1/splits.csv`), firmware params (float32,
