@@ -183,10 +183,11 @@ params > defaults. **Modes:** full (detection + suppression); `classifier_only_m
     D003974, D003733 and two HW3.5 EVT units, B050010 and B050008 (unpushed `edge` commit `7c159e3`).
   - So most NCL pre-release devices probably still run release 1. NCL is a pre-release on all of them;
     WRM is the deployed detector.
-- **Python defaults are release 1** (the current NCL pre-release firmware on most devices): `rain_frame_classifier.py` (`td_gate_threshold` 3.4,
-  `new_rain_mode3_flux_min` 2.45), `rain_signal_processor.py` (`clip_rain_min_frames` 4), and
-  `tests/edge/rain_detection/conftest.py`. Move them together with the golden baselines in
-  rain_anomaly_analysis, not on their own. Note that `conftest.py` uses `q = 0.30`, not firmware's 0.25.
+- **Python defaults are release 2** (since 2026-12-16), matching noisecl Release-2.2.204.14 in firmware bundles
+  2.2.0.16 / 2.2.4.16: `rain_frame_classifier.py` (`td_gate_threshold` 3.7, `new_rain_mode3_flux_min` 3.5),
+  `rain_signal_processor.py` (`clip_rain_min_frames` 2), and `tests/edge/rain_detection/conftest.py`. For release 1,
+  pass the three values explicitly: the two thresholds in `params["detector"]` and `clip_rain_min_frames` at the top
+  level. Note that `conftest.py` uses `q = 0.30`, not firmware's 0.25.
 
 ## 4. Firmware alignment and parity
 

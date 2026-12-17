@@ -893,7 +893,7 @@ class RainFrameClassifierMixin:
         legacy_mode12_flux_min = float(self._dget("new_rain_mode12_flux_min", 2.63))
         mode1_flux_min = float(self._dget("new_rain_mode1_flux_min", legacy_mode12_flux_min))
         mode2_flux_min = float(self._dget("new_rain_mode2_flux_min", 2.57))
-        mode3_flux_min = float(self._dget("new_rain_mode3_flux_min", 2.45))
+        mode3_flux_min = float(self._dget("new_rain_mode3_flux_min", 3.5))
         min_support_count = int(self._dget("new_rain_min_support_count", 3))
 
         primary_mode_flux = np.nan_to_num(normalized_mode_flux_by_mode[0], nan=0.0, posinf=0.0, neginf=0.0)
@@ -912,7 +912,7 @@ class RainFrameClassifierMixin:
 
         # TD gate: require minimum crest factor and optionally reject overly spiky
         # frames using an upper threshold on kurtosis.
-        td_gate_threshold = float(self._dget("td_gate_threshold", 3.4))
+        td_gate_threshold = float(self._dget("td_gate_threshold", 3.7))
         td_kurtosis_upper_threshold = self._dget("td_kurtosis_upper_threshold", 12.0)
         td_gate_value = td_crest_factor
         td_gate_mask = td_gate_value > td_gate_threshold
@@ -1420,14 +1420,14 @@ class RainFrameClassifierState:
         mode_flux_norm_min: float = 1.0,
         mode_weights=None,
         # TD gate
-        td_gate_threshold: float = 3.4,
+        td_gate_threshold: float = 3.7,
         td_kurtosis_upper_threshold=12.0,
         # FD decision thresholds
         new_rain_primary_flux_min: float = 2.19,
         new_rain_mode12_flux_min: float = 2.63,
         new_rain_mode1_flux_min: Optional[float] = None,
         new_rain_mode2_flux_min: Optional[float] = 2.57,
-        new_rain_mode3_flux_min: float = 2.45,
+        new_rain_mode3_flux_min: float = 3.5,
         new_rain_min_support_count: int = 3,
         # Noise label
         noise_hi: float = 0.80,
@@ -2485,13 +2485,13 @@ class RainFrameClassifierState:
             mode_flux_norm_q=float(np.clip(dget("mode_flux_norm_q", 20.0), 0.0, 100.0)),
             mode_flux_norm_min=float(dget("mode_flux_norm_min", 1.0)),
             mode_weights=dget("mode_weights", None),
-            td_gate_threshold=float(dget("td_gate_threshold", 3.4)),
+            td_gate_threshold=float(dget("td_gate_threshold", 3.7)),
             td_kurtosis_upper_threshold=dget("td_kurtosis_upper_threshold", 12.0),
             new_rain_primary_flux_min=float(dget("new_rain_primary_flux_min", 2.19)),
             new_rain_mode12_flux_min=legacy_mode12,
             new_rain_mode1_flux_min=float(dget("new_rain_mode1_flux_min", legacy_mode12)),
             new_rain_mode2_flux_min=float(dget("new_rain_mode2_flux_min", 2.57)),
-            new_rain_mode3_flux_min=float(dget("new_rain_mode3_flux_min", 2.45)),
+            new_rain_mode3_flux_min=float(dget("new_rain_mode3_flux_min", 3.5)),
             new_rain_min_support_count=int(dget("new_rain_min_support_count", 3)),
             noise_hi=float(dget("noise_hi", 0.80)),
             mode_flux_noise_max=float(dget("mode_flux_noise_max", 1.5)),

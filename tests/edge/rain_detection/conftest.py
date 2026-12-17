@@ -10,7 +10,7 @@ SAMPLE_RATE = 11_162
 
 @pytest.fixture
 def detector_params() -> dict[str, Any]:
-    """Deployed CM7 detector configuration used by the regression tests."""
+    """CM7 detector configuration (NCL release 2) used by the regression tests."""
     return {
         "mode_bands": [(450.0, 650.0), (800.0, 1050.0), (1500.0, 1800.0),
                        (2350.0, 2550.0), (3150.0, 3350.0)],
@@ -28,10 +28,10 @@ def detector_params() -> dict[str, Any]:
         "new_rain_primary_flux_min": 2.19,
         "new_rain_mode1_flux_min": 2.63,
         "new_rain_mode2_flux_min": 2.57,
-        "new_rain_mode3_flux_min": 2.45,
+        "new_rain_mode3_flux_min": 3.5,
         "new_rain_min_support_count": 3,
         "noise_hi": 0.85,
-        "td_gate_threshold": 3.4,
+        "td_gate_threshold": 3.7,
         "td_kurtosis_upper_threshold": 12.0,
         "td_soft_enable": False,
         "td_soft_subframe_len": 16,
@@ -65,7 +65,7 @@ def processor_params(detector_params: dict[str, Any]) -> dict[str, Any]:
         "hop": 128,
         "eps": 1e-9,
         "q": 0.30,
-        "clip_rain_min_frames": 4,
+        "clip_rain_min_frames": 2,
         "detector": detector_params,
         "classifier_only_mode": True,
         "dump_features": True,
