@@ -405,17 +405,18 @@ class NoiseGateConfig:
                    before the band sum, so M_band_fft and M_clean_fft include it. Applies in either gate mode;
                    detector, buffer and gain are unchanged.
     crest_signal   signal the crest terms (per-subframe peak, sum, sum of squares, combined over the window) come from:
-                   "bpf" = the 400-700 Hz band-pass output (OTA rev 20 / first setting); "hpf" = the 350 Hz high-pass
-                   output, the signal CM7's TD crest uses. The ncrest test, the warm-up crest and the stale guard's crest
-                   use it; the stale-floor energy test, adaptive-hold distance, minimum tracking, cap and buffer stay on
-                   the band-pass subframe energies. Not an OTA rev 20 field.
+                   "hpf" = the 350 Hz high-pass output, the signal CM7's TD crest uses: firmware's ncrest mode (decided
+                   2026-12-17; not an OTA field). "bpf" = the 400-700 Hz band-pass output: Python only (history, raa
+                   parity), not in firmware; default until CM4_FIRST_SETTING moves. The ncrest test, the warm-up crest
+                   and the stale guard's crest use it; the stale-floor energy test, adaptive-hold distance, minimum
+                   tracking, cap and buffer stay on the band-pass subframe energies.
     crest_noise_ref
                    noise energy N^2 in the crest formula (N = sqrt(N_sub x factor / subframe_len)): "band" = N_sub as
                    is (today); "none" = no noise term (plain crest at crest_c); "fixed" = N_sub x crest_k; "ratio" =
                    N_sub x r, r = EMA_h / EMA_b of the learned subframes' high-pass / band-pass energies (weight
                    ratio_alpha; the first learned subframe seeds both; updated after each frame's mask, used from the
                    next frame; r = 1 while EMA_b = 0; cleared by a full reset). "fixed" and "ratio" need crest_signal
-                   "hpf". Not an OTA rev 20 field.
+                   "hpf". Firmware implements "band" only; the others are Python-only research options.
     cap_mult       pre-event cap (0 = off; firmware 2, 4, ..., 14): N_eff = min(N_raw, cap_mult x N_pre), where N_pre
                    is the estimate at the end of the event-entry check (BandNoiseEstimator.latch_pre_event(), or
                    automatically after BandNoiseEstimatorConfig.cap_entry_frames frames). N_eff feeds the gain and is

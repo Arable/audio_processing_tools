@@ -162,6 +162,19 @@ No important findings.
 
 No findings in this change (findings only in the untracked `backend/` folder).
 
+### Note 2026-12-17: rain_anomaly_analysis follow-up on PR #12 (`e67384f`)
+
+Gist of raa's reply (pasted by the user): float32 gives bit-identical mm/h on all 12,715 primary-cohort field clips
+for legacy, the band-pass first setting and the HPF crest 3.7 with `stale_k` 0 (raa field runs were already float32);
+an independent HPF-crest spot check matches (masks, `N_E` exact); `CM4_FIRST_SETTING` stays until the proposal agrees
+the HPF crest; Set M `r_alpha` / seeding stay provisional pending a raa sweep. Open point sent back: OTA rev 20 Set B
+has no field selecting the crest signal (nor `crest_noise_ref`, `crest_k`, `ratio_alpha`), so the HPF crest needs a
+new field or a hardcoded firmware change.
+Decision back from raa (user, same day): no new field, OTA rev 20 unchanged; firmware ncrest takes the crest on the
+HPF output only (`crest_signal` "hpf"), `crest_noise_ref` "band" only; "bpf" and the other noise references stay in
+Python, marked not in firmware. `CM4_FIRST_SETTING` moves (hpf, `crest_c` 3.7, `stale_k` 0) after the proposal update;
+then regenerate golden vectors and the docs' Set B table.
+
 ### Parity checks run alongside (not in the test suite)
 
 45 field clips (30 ds36 rain, 15 ds36 gust; rain_anomaly_analysis `p1/splits.csv`), firmware params (float32,

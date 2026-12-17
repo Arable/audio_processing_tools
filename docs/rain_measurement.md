@@ -240,20 +240,24 @@ ncrest^2 = max|x|^2 / (mean x^2 − 2·N·mean x + N^2)      flagged if ncrest >
 - In G0 mode every ncrest-only field must be off (`crest_c` None, `k_post` 0, `stale_k` 0, `warmup_crest` 3.4, no
   adaptive hold, minimum tracking or cap, crest options at their defaults), as firmware Set B requires; droop
   correction is allowed in either mode.
-- **Crest signal and noise reference** (not OTA rev 20 fields; defaults keep rev 20 behaviour):
-  - `crest_signal`: `"bpf"` (default) takes the crest terms on the 400–700 Hz band-pass output; `"hpf"` on the 350 Hz
-    high-pass output, the signal CM7's TD crest uses. The ncrest test, the warm-up crest and the stale guard's crest
+- **Crest signal and noise reference** (not OTA fields). Decided 2026-12-17 (raa, user): **firmware's ncrest mode
+  takes the crest on the high-pass output only** (`crest_signal` `"hpf"`, `crest_noise_ref` `"band"`); Set B
+  `crest_c` and `warmup_crest` refer to that crest, and OTA rev 20 is unchanged. The other values stay in Python,
+  opt-in, **not in firmware**:
+  - `crest_signal`: `"hpf"` takes the crest terms on the 350 Hz high-pass output, the signal CM7's TD crest uses
+    (firmware). `"bpf"` (Python default for now, until `CM4_FIRST_SETTING` moves) takes them on the 400–700 Hz
+    band-pass output: kept for history and raa parity, not in firmware. The ncrest test, the warm-up crest and the stale guard's crest
     use it; the stale-floor energy test, adaptive-hold distance, minimum tracking, cap and buffer stay on band-pass
     energies.
-  - `crest_noise_ref` sets `N²` in the crest formula: `"band"` (default) `N_sub`; `"none"` no noise term (plain crest
+  - `crest_noise_ref` sets `N²` in the crest formula: `"band"` (default, firmware) `N_sub`; not in firmware: `"none"` no noise term (plain crest
     at `crest_c`); `"fixed"` `N_sub × crest_k`; `"ratio"` `N_sub × r`, `r = EMA_h / EMA_b` of the learned
     subframes' high-pass / band-pass energies (weight `ratio_alpha`, default 1/30; only the first learned subframe
     seeds them; used from the next frame; `r = 1` while `EMA_b` is 0; cleared by a full reset). `"fixed"` and
     `"ratio"` need `"hpf"`, and `"hpf"` needs the high-pass filter. The raa reference re-seeds while `EMA_b` is 0;
     the two differ only when the first learned subframes are exact digital silence.
-  - rain_anomaly_analysis's tentative recommendation (handoff 2026-12-17, not an OTA change): ncrest on `"hpf"`,
-    `"band"`, `crest_c` 3.7, `stale_k` 0, the rest as the first setting (field wet hours 0.910 of gated WRM against
-    0.867 with the band-pass crest).
+  - The first setting is to become ncrest on `"hpf"`, `"band"`, `crest_c` 3.7, `stale_k` 0, the rest unchanged (field
+    wet hours 0.910 of gated WRM against 0.867 with the band-pass crest). `CM4_FIRST_SETTING` still holds the
+    band-pass values and moves once the measurement proposal is updated.
 - In ncrest mode the gate's mask is the only learning veto: `force_learn_all`, `learn_during_rain` and replenishment
   are refused by `validate()`.
 - Each frame reports why subframes were kept out (`veto_crest` / `veto_hold` / `veto_mt`, disjoint, OR = the mask),
@@ -372,8 +376,8 @@ field (new firmware, not in pluvira `master`).
 | `gate.hold_db_per_sub`, `gate.k_max` | Set B, same names | 0, 0 | Adaptive hold (off) |
 | `gate.mt_db`, `gate.mt_win`, `gate.mt_rank` | Set B, same names | 0, 8, 1 | Minimum tracking (off) |
 | `gate.cap_mult` | Set B `cap_mult` | 0 | Pre-event cap (off) |
-| `gate.crest_signal` | not in OTA rev 20 | `"bpf"` | Crest on the band-pass or high-pass output |
-| `gate.crest_noise_ref`, `gate.crest_k`, `gate.ratio_alpha` | not in OTA rev 20 | `"band"`, 1.0, 1/30 | Noise term in the crest formula |
+| `gate.crest_signal` | no field: firmware ncrest = `"hpf"` | `"bpf"` | Crest on the high-pass output (firmware) or band-pass (Python only) |
+| `gate.crest_noise_ref`, `gate.crest_k`, `gate.ratio_alpha` | no field: firmware = `"band"` | `"band"`, 1.0, 1/30 | Noise term in the crest formula; other values Python only |
 | `cap_entry_frames` | event entry = end of the 3 s check (`disdrometer.c`) | 65 | Offline stand-in for event entry (0 = `latch_pre_event()` only) |
 | `fw_zero_filter_state` | firmware always zeroes | False | Filter state after reset |
 | `set_m.t_raw` (`setm.t_raw`) | `RAIN_ENERGY_THRESHOLD`; Set M `t_raw` | 0.6 | Raw histogram count threshold and origin |
