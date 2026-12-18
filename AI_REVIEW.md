@@ -190,6 +190,20 @@ identical outputs at crest 3.7 on the golden clip, as raa found; the label tells
 
 No actionable findings.
 
+### Change 2026-12-18: C-port acceptance set with the firmware filter start (raa review)
+
+raa found (1) the golden vectors used Python's seeded filter start, while firmware zeroes the filters after a reset;
+(2) the docs' field figure 0.910 was the empty-estimator replay. Both checked and correct. Added
+`band_noise_fw_start_golden.npz` (first setting and legacy, float32, `fw_zero_filter_state` True) as the C-port
+acceptance set, with the raa reference's runs: float64 exact, float32 masks / `N_sub` / `N_E` / gain exact, magnitudes
+within 3e-7. On the test clip the start changes only frames 0-1 and no learning decision. `fw_zero_filter_state` no
+longer turns the label to `custom` (a firmware-fidelity option, like dtype). Docs now give 0.888 (estimator running;
+BPF 0.872, today 0.843; raa `score_hpf_check_warm.md` @ `db94d14`).
+
+### Round 19 (2026-12-18, Codex `codex review --uncommitted`, firmware-start acceptance set)
+
+No findings in this change (one finding in the untracked `backend/` folder, for the separate PR).
+
 ### Parity checks run alongside (not in the test suite)
 
 45 field clips (30 ds36 rain, 15 ds36 gust; rain_anomaly_analysis `p1/splits.csv`), firmware params (float32,

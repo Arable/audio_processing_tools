@@ -106,7 +106,7 @@ def test_first_setting_preset_turns_new_logic_on():
     ({**CM4_FIRST_SETTING, "setm.e_min": 0.4}, "custom"),           # both presets keep Set M at today's values
     ({"setm.dsd_raw_nc": True}, "custom"),
     ({**CM4_FIRST_SETTING, "det.M_db": 8.0}, "custom"),
-    ({**CM4_FIRST_SETTING, "fw_zero_filter_state": True}, "custom"),
+    ({**CM4_FIRST_SETTING, "fw_zero_filter_state": True}, "first_setting"),   # firmware filter start, not a setting
     ({"noise_buffer_ttl_frames": 100}, "custom"),
     ({"learn_during_rain": True}, "custom"),
     ({**CM4_FIRST_SETTING, "dtype": "float64"}, "first_setting"),  # precision only
@@ -802,3 +802,36 @@ def test_first_setting_matches_reference_golden(dtype, tag, preset, name):
                 np.testing.assert_allclose(st[k], r, rtol=1e-6, err_msg=k)
             else:
                 np.testing.assert_array_equal(st[k], r, err_msg=k)
+
+
+FW_START_GOLDEN = Path(__file__).parent / "data" / "band_noise_fw_start_golden.npz"
+
+
+@pytest.mark.parametrize("tag,preset,name", [
+    ("first", CM4_FIRST_SETTING, "first_setting"),
+    ("legacy", CM4_LEGACY, "legacy"),
+])
+def test_c_port_acceptance_vectors_firmware_filter_start(tag, preset, name):
+    """C-port acceptance set: float32 with the firmware filter start (fw_zero_filter_state True). Frozen apt outputs
+    exactly; the raa reference (cm4_gated_noise.py @ 6be3651, same option) in float64 exactly and in float32 for
+    mask, N_sub, N_E and gain (magnitudes within 1e-6: the reference's droop factor is float64)."""
+    golden = np.load(FW_START_GOLDEN)
+    params = {**FW, **preset, "fw_zero_filter_state": True}
+    res, st = BandNoiseEstimatorProcessor().run(_clip(), params)
+    assert res["cm4_setting"] == name
+    keys = sorted({k.split("/", 2)[2] for k in golden.files if k.startswith(f"{tag}/float32/")})
+    assert {"M_band_fft", "M_clean_fft", "N_E", "N_sub", "rain_submask"} <= set(keys)
+    for k in keys:
+        np.testing.assert_array_equal(st[k], golden[f"{tag}/float32/{k}"], err_msg=k)
+        r = golden[f"{tag}/ref_float32/{k}"]
+        if k in ("M_band_fft", "M_clean_fft"):
+            np.testing.assert_allclose(st[k], r, rtol=1e-6, err_msg=k)
+        else:
+            np.testing.assert_array_equal(st[k], r, err_msg=k)
+    _, s64 = BandNoiseEstimatorProcessor().run(_clip(), {**params, "dtype": "float64"})
+    for k in keys:
+        np.testing.assert_array_equal(s64[k], golden[f"{tag}/ref_float64/{k}"], err_msg=k)
+    # the firmware start differs from the Python start (seeded filters) in the first frames only
+    _, seeded = BandNoiseEstimatorProcessor().run(_clip(), {**FW, **preset})
+    d = np.flatnonzero(np.asarray(seeded["M_band_fft"]) != golden[f"{tag}/float32/M_band_fft"])
+    assert d.size and d.max() < 4

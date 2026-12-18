@@ -261,12 +261,17 @@ ncrest^2 = max|x|^2 / (mean x^2 − 2·N·mean x + N^2)      flagged if ncrest >
     `"ratio"` need `"hpf"`, and `"hpf"` needs the high-pass filter. The raa reference re-seeds while `EMA_b` is 0;
     the two differ only when the first learned subframes are exact digital silence.
   - First setting (approved 2026-12-17): `"hpf"`, `"band"`, `crest_c` 3.7, `stale_k` 0, the rest unchanged. Field wet
-    hours 0.910 of gated WRM against 0.867 with the band-pass crest (rain_anomaly_analysis, 12,715 clips). OTA rev
+    hours 0.888 of gated WRM with the estimator running, against 0.872 with the band-pass crest and 0.843 today
+    (rain_anomaly_analysis `score_hpf_check_warm.md`, `db94d14`, 12,715 clips; 0.910 is the replay from an empty
+    estimator). OTA rev
     20 Set B bytes of the first setting (raa encoder `c7dcaf8`): `00 02 10 42 21 5A C3 9B C0 16 40 01 00 87`
     (`crest_c` code 270, `stale_k` code 0, `warmup_crest` code 240).
-  - C-port acceptance vectors: `tests/edge/rain_measurement/data/band_noise_first_setting_golden.npz`, first setting
-    and the BPF fixture on the synthetic test clip; float64 equal to the raa reference, float32 = apt's
-    firmware-precision outputs (masks, `N_sub`, `N_E`, gain equal to the reference's float32 run).
+  - **C-port acceptance vectors:** `tests/edge/rain_measurement/data/band_noise_fw_start_golden.npz`: the first
+    setting and the legacy preset, float32, firmware filter start (`fw_zero_filter_state` True), on the synthetic
+    test clip. float32 = apt's firmware-precision outputs; the file also holds the raa reference's float32 and float64
+    runs (float64 equal to apt exactly; float32 masks, `N_sub`, `N_E` and gain equal, magnitudes within 3e-7).
+  - Python-reference parity vectors: `band_noise_first_setting_golden.npz` (first setting and the BPF fixture, Python
+    filter start).
 - In ncrest mode the gate's mask is the only learning veto: `force_learn_all`, `learn_during_rain` and replenishment
   are refused by `validate()`.
 - Each frame reports why subframes were kept out (`veto_crest` / `veto_hold` / `veto_mt`, disjoint, OR = the mask),
@@ -327,7 +332,7 @@ detector, buffer and gain are unchanged. `droop_ratio` is in the frame output an
 **Filter start** (`fw_zero_filter_state`, default False): Python seeds the HPF/BPF states at steady state
 scaled by the first sample after each `reset()`; firmware zeroes them (`band_noise_dsd_reset()` clears
 `filters_init`, and the CMSIS biquad init zeroes the state). Only the first frames after a reset differ.
-Use True for firmware parity vectors.
+Use True for firmware parity vectors (the C-port acceptance set uses it). It is not part of the setting label.
 
 ### 2.5 Telemetry and the batch adapter
 

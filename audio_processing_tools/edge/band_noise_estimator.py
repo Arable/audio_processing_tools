@@ -608,10 +608,11 @@ def _same_value(a: Any, b: Any) -> bool:
 
 
 def _non_set_b_at_defaults(cfg: "BandNoiseEstimatorConfig") -> bool:
-    """True when every field outside Set B (q, beta, gate) equals BandNoiseEstimatorConfig()'s, dtype excepted."""
+    """True when every field outside Set B (q, beta, gate) equals BandNoiseEstimatorConfig()'s, dtype and
+    fw_zero_filter_state (how firmware starts its filters) excepted."""
     ref = BandNoiseEstimatorConfig()
     for f in fields(cfg):
-        if f.name in ("q", "beta", "gate", "dtype", "det"):
+        if f.name in ("q", "beta", "gate", "dtype", "det", "fw_zero_filter_state"):
             continue
         if not _same_value(getattr(cfg, f.name), getattr(ref, f.name)):
             return False
@@ -630,8 +631,8 @@ def cm4_setting_name(cfg: "BandNoiseEstimatorConfig") -> str:
     Set B values are compared as they take effect (gate_mode 0/1 = 'g0'/'ncrest'; fields of options that are off are
     ignored). Any other BandNoiseEstimatorConfig or detector field away from its default (W, TTL, force_learn_all,
     det.M_db, fw_zero_filter_state, cap_entry_frames, Set M, ...) gives 'custom' (both presets keep Set M at today's
-    values, as the first CM4 deployment does); only dtype and the detector's fs / n_fft (copied from the estimator)
-    are not compared. So a run labelled 'legacy' ran today's logic and one labelled 'first_setting' ran the
+    values, as the first CM4 deployment does); only dtype, fw_zero_filter_state (precision and filter start, both
+    firmware-fidelity options) and the detector's fs / n_fft (copied from the estimator) are not compared. So a run labelled 'legacy' ran today's logic and one labelled 'first_setting' ran the
     new firmware's default.
     """
     if not _non_set_b_at_defaults(cfg):
