@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
 from typing import Any, Dict, Tuple
 import numpy as np
 
 from .band_noise_estimator import (
+    BandNoiseEnergyStats,
     BandNoiseEstimator,
     BandNoiseEstimatorConfig,
     NoiseFrameDetectorConfig,
+    NoiseGateConfig,
+    cm4_set_b,
+    cm4_set_m,
+    cm4_setting_name,
 )
+from .cm4_dsd import Cm4DsdAccumulator, Cm4SetMConfig
+
+# The estimator this module's labels describe; run() builds through the module name BandNoiseEstimator, which callers
+# may replace.
+_PLAIN_ESTIMATOR = BandNoiseEstimator
 
 class BandNoiseEstimatorProcessor:
     """
@@ -34,8 +45,13 @@ class BandNoiseEstimatorProcessor:
         Build BandNoiseEstimatorConfig from params dict.
         We accept both 'fs' and framework-style 'sample_rate'.
 
-        Also supports nested detector overrides via dotted keys:
+        Also supports nested detector and noise-gate overrides via dotted keys:
           det.M_db, det.N_db, det.D_db, det.k_subframes, det.primary_hz, det.rain_bands_hz
+          gate.gate_mode, gate.crest_c, gate.k_post, ..., gate.cap_mult (NoiseGateConfig; presets CM4_LEGACY =
+          the default, CM4_FIRST_SETTING = the new firmware's default). results/state["cm4_setting"] names what ran.
+          setm.t_raw, setm.e_min, setm.t_max, setm.nc_c, setm.log_factor, setm.dsd_raw_nc, setm.calibration_id,
+          setm.r_alpha (Cm4SetMConfig: OTA Set M binning; defaults = today).
+        Unknown gate./setm. keys raise, so a misspelt Set B / Set M field cannot fall back to its default silently.
         """
         cfg = BandNoiseEstimatorConfig()
         # Backward compat: older BandNoiseEstimatorConfig may not have det yet.
@@ -56,6 +72,18 @@ class BandNoiseEstimatorProcessor:
                 subk = k.split(".", 1)[1]
                 if hasattr(cfg.det, subk):
                     setattr(cfg.det, subk, v)
+                continue
+            if k.startswith("gate."):
+                subk = k.split(".", 1)[1]
+                if subk not in {f.name for f in fields(NoiseGateConfig)}:
+                    raise ValueError(f"unknown noise-gate parameter {k!r}")
+                setattr(cfg.gate, subk, v)
+                continue
+            if k.startswith("setm."):
+                subk = k.split(".", 1)[1]
+                if subk not in {f.name for f in fields(Cm4SetMConfig)}:
+                    raise ValueError(f"unknown Set M parameter {k!r}")
+                setattr(cfg.set_m, subk, v)
                 continue
 
             if hasattr(cfg, k):
@@ -123,26 +151,20 @@ class BandNoiseEstimatorProcessor:
         n_frames = 1 + (len(x) - N) // hop if len(x) >= N else 0
         times_s = (np.arange(n_frames, dtype=np.float64) * hop) / fs
 
-        empty_energy_stats = {
-            "noise_energy_sum": 0.0,
-            "rain_energy_sum": 0.0,
-            "total_energy_sum": 0.0,
-            "noise_frame_count": 0,
-            "rain_frame_count": 0,
-            "total_frame_count": 0,
-            "noise_buffer_valid_count": 0,
-            "noise_learned_subframe_count": 0,
-            "noise_replenish_count": 0,
-            "noise_effective_q": float(cfg.q),
-            "noise_energy_mean": 0.0,
-            "rain_energy_mean": 0.0,
-            "total_energy_mean": 0.0,
-        }
+        empty_energy_stats = BandNoiseEnergyStats().as_dict()   # same keys as a run with frames
+        empty_energy_stats["noise_effective_q"] = float(cfg.q)
+
+        # Which CM4 setting ran: "legacy" (today's firmware, the default), "first_setting" or "custom".
+        cm4_setting = cm4_setting_name(cfg)
+        set_b = cm4_set_b(cfg)
+        set_m = cm4_set_m(cfg)
+        dsd = Cm4DsdAccumulator(cfg.set_m, dtype=dtype)
 
         if n_frames == 0:
             results = {
                 "processor": self.name,
                 "mode": self.mode,
+                "cm4_setting": cm4_setting,
                 "n_frames": 0,
                 "M_clean_med": np.nan,
                 "M_clean_fft_med": np.nan,
@@ -152,10 +174,15 @@ class BandNoiseEstimatorProcessor:
                 "noise_effective_q_med": np.nan,
                 "fft_rain_frac": np.nan,
                 **{f"energy_stats__{k}": v for k, v in empty_energy_stats.items()},
+                **{f"dsd__{k}": v for k, v in dsd.report().items() if np.ndim(v) == 0},
             }
             state: Dict[str, Any] = {
                 "processor": self.name,
                 "mode": self.mode,
+                "cm4_setting": cm4_setting,
+                "cm4_set_b": set_b,
+                "cm4_set_m": set_m,
+                "dsd": dsd.report(),
                 "times_s": times_s,
                 "M_band": np.zeros(0, dtype=dtype),
                 "E_band": np.zeros(0, dtype=dtype),
@@ -172,6 +199,11 @@ class BandNoiseEstimatorProcessor:
                 "M_clean_fft": np.zeros(0, dtype=dtype),
                 "E_band_fft": np.zeros(0, dtype=dtype),
                 "E_hpf": np.zeros(0, dtype=dtype),
+                "droop_ratio": np.zeros(0, dtype=np.float64),
+                **{k: np.zeros(0, dtype=dtype) for k in ("drop_energy_level", "N_sub_raw", "n_sub_prev", "t_nc", "R")},
+                **{k: np.zeros(0, dtype=bool) for k in ("cap_active", "estimate_valid", "stale", "r_valid")},
+                **{k: np.zeros((0, S), dtype=bool) for k in ("veto_crest", "veto_hold", "veto_mt")},
+                **{k: np.zeros(0, dtype=np.int16) for k in ("raw_bin", "nc_bin")},
                 "config": cfg,
                 "energy_stats": empty_energy_stats,
             }
@@ -192,6 +224,21 @@ class BandNoiseEstimatorProcessor:
         M_clean_fft = np.zeros(n_frames, dtype=dtype)
         E_band_fft = np.zeros(n_frames, dtype=dtype)
         E_hpf = np.zeros(n_frames, dtype=dtype)
+        droop_ratio = np.ones(n_frames, dtype=np.float64)
+        drop_energy_level = np.zeros(n_frames, dtype=dtype)
+        N_sub_raw = np.zeros(n_frames, dtype=dtype)
+        n_sub_prev = np.zeros(n_frames, dtype=dtype)
+        cap_active = np.zeros(n_frames, dtype=bool)
+        estimate_valid = np.zeros(n_frames, dtype=bool)
+        stale = np.zeros(n_frames, dtype=bool)
+        veto_crest = np.zeros((n_frames, S), dtype=bool)
+        veto_hold = np.zeros((n_frames, S), dtype=bool)
+        veto_mt = np.zeros((n_frames, S), dtype=bool)
+        t_nc = np.zeros(n_frames, dtype=dtype)
+        R = np.full(n_frames, np.nan, dtype=dtype)
+        r_valid = np.zeros(n_frames, dtype=bool)
+        raw_bin = np.full(n_frames, -1, dtype=np.int16)
+        nc_bin = np.full(n_frames, -1, dtype=np.int16)
 
         fft_rain_frame = np.zeros(n_frames, dtype=bool)
 
@@ -200,6 +247,10 @@ class BandNoiseEstimatorProcessor:
 
         # Streaming loop
         est = BandNoiseEstimator(cfg)
+        if type(est) is not _PLAIN_ESTIMATOR:
+            # A caller replaced the estimator class (e.g. the rain_anomaly_analysis reference wrapper patches this
+            # module's BandNoiseEstimator): the config no longer says what ran.
+            cm4_setting = "custom"
         if hasattr(est, "reset"):
             est.reset()
         elif hasattr(est, "reset_for_new_stream"):
@@ -221,6 +272,19 @@ class BandNoiseEstimatorProcessor:
             M_clean_fft[i] = out.M_clean_fft
             E_band_fft[i] = out.E_band_fft
             E_hpf[i] = out.E_hpf
+            droop_ratio[i] = out.droop_ratio
+            drop_energy_level[i] = out.drop_energy_level
+            N_sub_raw[i] = out.N_sub_raw
+            n_sub_prev[i] = out.n_sub_prev
+            cap_active[i] = out.cap_active
+            estimate_valid[i] = out.estimate_valid
+            stale[i] = out.stale
+            if out.veto_crest is not None:
+                veto_crest[i], veto_hold[i], veto_mt[i] = out.veto_crest, out.veto_hold, out.veto_mt
+            d = dsd.process_frame(E_raw=out.drop_energy_level, M_clean_fft=out.M_clean_fft,
+                                  fft_rain_frame=out.fft_rain_frame, estimate_valid=out.estimate_valid,
+                                  G_mag=out.G_mag)
+            t_nc[i], R[i], r_valid[i], raw_bin[i], nc_bin[i] = d["t_nc"], d["R"], d["r_valid"], d["raw_bin"], d["nc_bin"]
 
             # Defensive shape checks (helps catch config / estimator mismatches)
             if out.subE.shape[0] != S:
@@ -236,11 +300,13 @@ class BandNoiseEstimatorProcessor:
             N_sub[i, :] = out.N_sub
 
         energy_stats = est.get_energy_stats().as_dict() if hasattr(est, "get_energy_stats") else {}
+        dsd_report = dsd.report()
 
         # Summary (used by results_df)
         results = {
             "processor": self.name,
             "mode": self.mode,  # kept for backward compatibility
+            "cm4_setting": cm4_setting,
             "n_frames": int(n_frames),
             "M_clean_med": float(np.median(M_clean)),
             "M_clean_fft_med": float(np.median(M_clean_fft)),
@@ -250,12 +316,16 @@ class BandNoiseEstimatorProcessor:
             "noise_effective_q_med": float(np.median(noise_effective_q)) if n_frames else np.nan,
             "fft_rain_frac": float(np.mean(fft_rain_frame)) if n_frames else np.nan,
             **{f"energy_stats__{k}": v for k, v in energy_stats.items()},
+            **{f"dsd__{k}": v for k, v in dsd_report.items() if np.ndim(v) == 0},
         }
 
         # Full debug state (used by tuning / plots)
         state: Dict[str, Any] = {
             "processor": self.name,
             "mode": self.mode,
+            "cm4_setting": cm4_setting,
+            "cm4_set_b": set_b,
+            "cm4_set_m": set_m,
             "times_s": times_s,
 
             "M_band": M_band,
@@ -274,6 +344,22 @@ class BandNoiseEstimatorProcessor:
             "M_clean_fft": M_clean_fft,
             "E_band_fft": E_band_fft,
             "E_hpf": E_hpf,
+            "droop_ratio": droop_ratio,
+            "drop_energy_level": drop_energy_level,
+            "N_sub_raw": N_sub_raw,
+            "n_sub_prev": n_sub_prev,
+            "cap_active": cap_active,
+            "estimate_valid": estimate_valid,
+            "stale": stale,
+            "veto_crest": veto_crest,
+            "veto_hold": veto_hold,
+            "veto_mt": veto_mt,
+            "t_nc": t_nc,
+            "R": R,
+            "r_valid": r_valid,
+            "raw_bin": raw_bin,
+            "nc_bin": nc_bin,
+            "dsd": dsd_report,
 
             "config": cfg,
             "energy_stats": energy_stats,
